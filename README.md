@@ -220,15 +220,15 @@ k-pdf compared with [MuPDF](https://mupdf.com), [poppler](https://poppler.freede
 
 | Task | k-pdf | MuPDF | poppler | Ghostscript |
 |---|--:|--:|--:|--:|
-| Render a page (time) | **37 ms** | 93 ms | 184 ms | 129 ms |
+| Render a page (time) | **37 ms** | 94 ms | 186 ms | 133 ms |
 | Render a page (peak memory) | **27 MB** | 65 MB | 43 MB | 55 MB |
 | Pixels matching MuPDF's render | **98.4%** | reference | 97.2% | 96.8% |
-| Extract all text (time) | **74 ms** | 654 ms | 547 ms | – |
-| Extract all text (peak memory) | **15 MB** | 54 MB | 40 MB | – |
-| Merge 5 files, 4,544 pages (time) | **365 ms** | 1.1 s | 3.7 s | – |
-| Merge (peak memory) | **134 MB** | 190 MB | 143 MB | – |
+| Extract all text (time) | **69 ms** | 659 ms | 554 ms | – |
+| Extract all text (peak memory) | **14 MB** | 54 MB | 40 MB | – |
+| Merge 5 files, 4,544 pages (time) | **399 ms** | 1.2 s | 3.8 s | – |
+| Merge (peak memory) | **135 MB** | 190 MB | 143 MB | – |
 | Lossless compression (output size) | **97.8%** | 99.0% | – | – |
-| Lossless compression (time) | 81 ms | **69 ms** | – | – |
+| Lossless compression (time) | 83 ms | **73 ms** | – | – |
 
 Times are the median of several runs after a warm-up, as the wall-clock time of the whole command (starting the program, opening the file and writing the result). Values across documents are geometric means. Memory is the peak resident memory of the process.
 
@@ -279,11 +279,11 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | Time to first page | Peak memory |
 |---|--:|--:|
-| Manual | 124 ms | 97 MB |
-| Maps | 172 ms | 95 MB |
-| Symbols | 131 ms | 123 MB |
-| Photo book | 400 ms | 139 MB |
-| R manual | 250 ms | 164 MB |
+| Manual | 115 ms | 95 MB |
+| Maps | 166 ms | 94 MB |
+| Symbols | 129 ms | 122 MB |
+| Photo book | 393 ms | 139 MB |
+| R manual | 235 ms | 162 MB |
 
 <details>
 <summary>All the numbers, per document</summary>
@@ -292,21 +292,21 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | k-pdf | MuPDF | poppler | Ghostscript |
 |---|--:|--:|--:|--:|
-| Manual | **19 ms** | 33 ms | 119 ms | 81 ms |
-| Maps | **62 ms** | 81 ms | 256 ms | 334 ms |
-| Symbols | **21 ms** | 104 ms | 147 ms | 89 ms |
-| Photo book | **120 ms** | 133 ms | 215 ms | 181 ms |
-| R manual | **23 ms** | 188 ms | 215 ms | 83 ms |
+| Manual | **19 ms** | 33 ms | 123 ms | 86 ms |
+| Maps | **63 ms** | 83 ms | 260 ms | 342 ms |
+| Symbols | **22 ms** | 103 ms | 148 ms | 88 ms |
+| Photo book | **123 ms** | 135 ms | 218 ms | 186 ms |
+| R manual | **23 ms** | 196 ms | 219 ms | 86 ms |
 
 **Rendering, peak memory**
 
 | Document | k-pdf | MuPDF | poppler | Ghostscript |
 |---|--:|--:|--:|--:|
-| Manual | **19 MB** | 33 MB | 27 MB | 41 MB |
-| Maps | **27 MB** | 43 MB | 30 MB | 42 MB |
+| Manual | **19 MB** | 33 MB | 28 MB | 41 MB |
+| Maps | **27 MB** | 43 MB | 29 MB | 42 MB |
 | Symbols | **23 MB** | 59 MB | 32 MB | 42 MB |
-| Photo book | **50 MB** | 153 MB | 139 MB | 149 MB |
-| R manual | **23 MB** | 92 MB | 42 MB | 45 MB |
+| Photo book | **49 MB** | 153 MB | 139 MB | 149 MB |
+| R manual | **22 MB** | 92 MB | 42 MB | 45 MB |
 
 **Rendering, pixels that match** (each channel within 24 of 255)
 
@@ -332,20 +332,20 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | k-pdf | MuPDF | poppler |
 |---|--:|--:|--:|
-| Manual | **23 ms** | 377 ms | 117 ms |
-| Maps | **42 ms** | 279 ms | 306 ms |
-| Symbols | **556 ms** | 3.6 s | 7.9 s |
-| Photo book | **5.4 ms** | 30 ms | 29 ms |
-| R manual | **746 ms** | 10.4 s | 6.1 s |
+| Manual | **25 ms** | 383 ms | 119 ms |
+| Maps | **41 ms** | 284 ms | 315 ms |
+| Symbols | **569 ms** | 3.7 s | 8.0 s |
+| Photo book | **3.5 ms** | 30 ms | 29 ms |
+| R manual | **768 ms** | 10.2 s | 6.0 s |
 
 **Text extraction, peak memory**
 
 | Document | k-pdf | MuPDF | poppler |
 |---|--:|--:|--:|
-| Manual | **8.5 MB** | 23 MB | 21 MB |
+| Manual | **7.9 MB** | 23 MB | 21 MB |
 | Maps | **11 MB** | 54 MB | 23 MB |
-| Symbols | **42 MB** | 112 MB | 84 MB |
-| Photo book | **6.6 MB** | 34 MB | 20 MB |
+| Symbols | **41 MB** | 112 MB | 84 MB |
+| Photo book | **6.5 MB** | 34 MB | 20 MB |
 | R manual | **27 MB** | 95 MB | 122 MB |
 
 **Text extraction, words in common** (F1 score of the words found)
@@ -377,29 +377,29 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | k-pdf | MuPDF | Ghostscript |
 |---|--:|--:|--:|
-| Manual | 22 ms | **15 ms** | 281 ms |
-| Maps | 111 ms | **44 ms** | 1.8 s |
-| Symbols | **253 ms** | 262 ms | 12.0 s |
-| Photo book | **18 ms** | 20 ms | 453 ms |
-| R manual | **328 ms** | 448 ms | 19.5 s |
+| Manual | 22 ms | **14 ms** | 292 ms |
+| Maps | 112 ms | **48 ms** | 1.8 s |
+| Symbols | **259 ms** | 281 ms | 12.0 s |
+| Photo book | **18 ms** | 22 ms | 456 ms |
+| R manual | **345 ms** | 487 ms | 20.2 s |
 
 **Merging**
 
 | Tool | Time | Peak memory | Output size |
 |---|--:|--:|--:|
-| k-pdf | 365 ms | 134 MB | 72 MB |
-| MuPDF | 1.1 s | 190 MB | 73 MB |
-| poppler | 3.7 s | 143 MB | 88 MB |
+| k-pdf | 399 ms | 135 MB | 72 MB |
+| MuPDF | 1.2 s | 190 MB | 73 MB |
+| poppler | 3.8 s | 143 MB | 88 MB |
 
 **Desktop viewers, peak memory**
 
 | Document | k-pdf | MuPDF | Evince | Papers |
 |---|--:|--:|--:|--:|
-| Manual | 93 MB | **27 MB** | 121 MB | 201 MB |
+| Manual | 92 MB | **27 MB** | 127 MB | 200 MB |
 | Maps | 92 MB | **33 MB** | 123 MB | 200 MB |
-| Symbols | 122 MB | **52 MB** | 186 MB | 268 MB |
-| Photo book | 133 MB | **25 MB** | 292 MB | 346 MB |
-| R manual | 158 MB | **90 MB** | 231 MB | 297 MB |
+| Symbols | 122 MB | **52 MB** | 186 MB | 269 MB |
+| Photo book | 134 MB | **25 MB** | 292 MB | 346 MB |
+| R manual | 157 MB | **90 MB** | 230 MB | 297 MB |
 
 **Documents** (listed in [bench/corpus.txt](bench/corpus.txt))
 
@@ -413,7 +413,7 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 </details>
 
-Measured on 2026-11-18 on Intel(R) Core(TM) Ultra 7 265 (20 threads, 31 GB RAM), Fedora Linux 43 (Workstation Edition), Linux 7.0.13-100.fc43.x86_64, with k-pdf v0.1.3-6-g3522614-dirty, MuPDF 1.27.2, poppler 25.07.0, Ghostscript 10.05.1, Evince 48.1, Papers 49.6. Rerun with `python3 bench/bench.py` (see the top of [bench/bench.py](bench/bench.py) for the options); it rebuilds k-pdf, measures everything again, redraws the charts and rewrites this section.
+Measured on 2026-11-22 on Intel(R) Core(TM) Ultra 7 265 (20 threads, 31 GB RAM), Fedora Linux 43 (Workstation Edition), Linux 7.0.13-100.fc43.x86_64, with k-pdf v0.1.3-8-g221f209-dirty, MuPDF 1.27.2, poppler 25.07.0, Ghostscript 10.05.1, Evince 48.1, Papers 49.6. Rerun with `python3 bench/bench.py` (see the top of [bench/bench.py](bench/bench.py) for the options); it rebuilds k-pdf, measures everything again, redraws the charts and rewrites this section.
 
 <!-- benchmarks:end -->
 

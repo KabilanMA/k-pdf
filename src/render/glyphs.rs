@@ -40,8 +40,9 @@ impl Deref for FontData {
 enum Program {
     /// TrueType / OpenType file (embedded or system substitute).
     Sfnt { data: Rc<FontData>, index: u32 },
-    /// A bare CFF font.
-    Cff(Vec<u8>),
+    /// A bare CFF font. It is repaired the first time a glyph fails to
+    /// draw (see `cff_fix`); the flag says whether that was tried.
+    Cff(RefCell<Vec<u8>>, std::cell::Cell<bool>),
     Type1(Type1Font),
     Type3 { procs: Dictionary, resources: Option<Dictionary>, matrix: [f64; 6] },
     None,
@@ -121,8 +122,9 @@ impl RenderFont {
                 let data = doc.decode_stream(&s).ok()?;
                 Some(data.chunks_exact(2).enumerate().map(|(cid, g)| (cid as u32, u16::from_be_bytes([g[0], g[1]]))).collect())
             }
-            Program::Cff(data) => {
-                let table = ttf_parser::cff::Table::parse(data)?;
+            Program::Cff(data, _) => {
+                let data = data.borrow();
+                let table = ttf_parser::cff::Table::parse(&data)?;
                 let map: HashMap<u32, u16> = (0..table.number_of_glyphs())
                     .filter_map(|g| table.glyph_cid(GlyphId(g)).map(|cid| (cid as u32, g)))
                     .collect();
@@ -173,8 +175,9 @@ impl RenderFont {
                 let gid = self.sfnt_gid(&face, code)?;
                 Some(face.glyph_hor_advance(gid)? as f64 / face.units_per_em() as f64)
             }
-            Program::Cff(data) => {
-                let table = ttf_parser::cff::Table::parse(data)?;
+            Program::Cff(data, _) => {
+                let data = data.borrow();
+                let table = ttf_parser::cff::Table::parse(&data)?;
                 let gid = self.cff_gid(&table, code)?;
                 Some(table.glyph_width(gid)? as f64 * table.matrix().sx as f64)
             }
@@ -206,13 +209,30 @@ impl RenderFont {
                 }
                 path.transform(Transform::from_scale(sx, 1.0 / upem))
             }
-            Program::Cff(data) => {
-                let table = ttf_parser::cff::Table::parse(data)?;
-                let gid = self.cff_gid(&table, code)?;
-                let mut b = Builder(PathBuilder::new());
-                table.outline(gid, &mut b).ok()?;
-                let m = table.matrix();
-                b.0.finish()?.transform(Transform::from_row(m.sx, m.ky, m.kx, m.sy, m.tx, m.ty))
+            Program::Cff(data, repaired) => {
+                let outline = |data: &[u8]| {
+                    let table = ttf_parser::cff::Table::parse(data)?;
+                    let gid = self.cff_gid(&table, code)?;
+                    let mut b = Builder(PathBuilder::new());
+                    match table.outline(gid, &mut b) {
+                        Ok(_) => {}
+                        // Nothing to draw, such as a space.
+                        Err(ttf_parser::CFFError::ZeroBBox) => return Some(None),
+                        Err(_) => return None,
+                    }
+                    let m = table.matrix();
+                    Some(b.0.finish().and_then(|p| p.transform(Transform::from_row(m.sx, m.ky, m.kx, m.sy, m.tx, m.ty))))
+                };
+                if let Some(path) = outline(&data.borrow()) {
+                    return path;
+                }
+                // A glyph that fails may use an operator ttf-parser
+                // doesn't take; repair the font once and try again.
+                if repaired.replace(true) {
+                    return None;
+                }
+                super::cff_fix::patch(&mut data.borrow_mut());
+                outline(&data.borrow()).flatten()
             }
             Program::Type1(t1) => {
                 let name = self.type1_name(t1, code)?;
@@ -348,7 +368,7 @@ fn embedded_program(doc: &Document, info: &Font) -> Option<Program> {
                     Face::parse(&data, 0).ok().map(|_| ())?;
                     Some(Program::Sfnt { data: Rc::new(FontData::Owned(data)), index: 0 })
                 } else if ttf_parser::cff::Table::parse(&data).is_some() {
-                    Some(Program::Cff(data))
+                    Some(Program::Cff(RefCell::new(data), Default::default()))
                 } else if data.starts_with(b"%!") {
                     // Occasionally a Type 1 font is stored as FontFile3.
                     Type1Font::parse(&data).map(Program::Type1)

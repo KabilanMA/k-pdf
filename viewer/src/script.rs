@@ -10,6 +10,7 @@
 //! move 300 250
 //! key ctrl+shift+h     # modifiers: ctrl (Cmd on macOS), shift, alt
 //! text Hello there     # typed text
+//! zoom 300 250 1.2     # zoom (as Ctrl+wheel or a pinch) by a factor at (x, y)
 //! wait 10              # frames
 //! pause 1500           # milliseconds (for work in the background)
 //! shot out.ppm         # once everything is rendered, save the window
@@ -109,6 +110,11 @@ impl Script {
                         add(&mut steps, Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
                     }
                     steps.push_back(Step::Modifiers(Modifiers::NONE));
+                }
+                ("zoom", [x, y, factor]) => {
+                    pointer = Pos2::new(*x, *y);
+                    add(&mut steps, Event::PointerMoved(pointer));
+                    add(&mut steps, Event::Zoom(*factor));
                 }
                 ("text", _) => add(&mut steps, Event::Text(rest.to_string())),
                 ("wait", [frames]) => steps.push_back(Step::Wait(*frames as u32)),

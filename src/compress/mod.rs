@@ -732,14 +732,29 @@ fn hash_object(o: &Object, canonical: &HashMap<u32, ObjRef>, h: &mut crate::hash
     }
 }
 
+/// Hashes a dictionary without regard to the order of its keys, which
+/// means nothing in PDF (ISO 32000-2 §7.3.7): each entry is hashed on its
+/// own and the results are summed, so no sorted copy is needed.
 fn hash_dict(d: &Dictionary, canonical: &HashMap<u32, ObjRef>, h: &mut crate::hash::FxHasher) {
     h.write_u8(7);
     h.write_usize(d.len());
+    let mut sum = 0u64;
     for (k, v) in d.iter() {
-        h.write_usize(k.len());
-        h.write(k);
-        hash_object(v, canonical, h);
+        let mut e = crate::hash::FxHasher::default();
+        e.write_usize(k.len());
+        e.write(k);
+        hash_object(v, canonical, &mut e);
+        sum = sum.wrapping_add(mix(e.finish()));
     }
+    h.write_u64(sum);
+}
+
+/// Spreads a hash's bits (the SplitMix64 finalizer), so that sums of
+/// entry hashes rarely collide.
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// Whether two objects are equal once references go through the merges.
@@ -757,8 +772,26 @@ fn same_object(a: &Object, b: &Object, canonical: &HashMap<u32, ObjRef>) -> bool
     }
 }
 
+/// Whether two dictionaries have the same entries, in any order. Keys are
+/// unique (`Dictionary::set` replaces), so with equal lengths the
+/// dictionaries are equal when every key is in both with equal values.
 fn same_dict(a: &Dictionary, b: &Dictionary, canonical: &HashMap<u32, ObjRef>) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| ka == kb && same_object(va, vb, canonical))
+    if a.len() != b.len() {
+        return false;
+    }
+    // Usually the keys are in the same order (written by the same program).
+    if a.iter().zip(b.iter()).all(|((ka, _), (kb, _))| ka == kb) {
+        return a.iter().zip(b.iter()).all(|((_, va), (_, vb))| same_object(va, vb, canonical));
+    }
+    // Otherwise walk both sorted key lists together, stopping at the
+    // first key or value that differs.
+    fn sorted(d: &Dictionary) -> Vec<(&[u8], &Object)> {
+        let mut e: Vec<_> = d.iter().collect();
+        e.sort_unstable_by(|x, y| x.0.cmp(y.0));
+        e
+    }
+    let (a, b) = (sorted(a), sorted(b));
+    a.iter().zip(&b).all(|((ka, va), (kb, vb))| ka == kb && same_object(va, vb, canonical))
 }
 
 /// Points references to merged objects at the one kept. Returns whether
@@ -827,5 +860,53 @@ impl<W: Write> Write for CountingWriter<W> {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict(entries: &[(&str, Object)]) -> Object {
+        let mut d = Dictionary::new();
+        for (k, v) in entries {
+            d.set(k.as_bytes().to_vec(), v.clone());
+        }
+        Object::Dictionary(d)
+    }
+
+    fn name(n: &str) -> Object {
+        Object::Name(n.as_bytes().to_vec())
+    }
+
+    fn reference(num: u32) -> Object {
+        Object::Reference(ObjRef { num, generation: 0 })
+    }
+
+    #[test]
+    fn merges_dictionaries_whose_keys_are_in_another_order() {
+        let mut objects = Objects::default();
+        let mut add = |num: u32, obj: Object| {
+            objects.insert(num, (ObjRef { num, generation: 0 }, obj));
+        };
+        // Two fonts with the same entries in another order.
+        add(1, dict(&[("Type", name("Font")), ("Subtype", name("Type1")), ("BaseFont", name("Helvetica"))]));
+        add(2, dict(&[("BaseFont", name("Helvetica")), ("Type", name("Font")), ("Subtype", name("Type1"))]));
+        // Resources that refer to each, also in another order: equal once
+        // the fonts are merged.
+        add(3, dict(&[("Font", dict(&[("F1", reference(1))])), ("ProcSet", name("PDF"))]));
+        add(4, dict(&[("ProcSet", name("PDF")), ("Font", dict(&[("F1", reference(2))]))]));
+        // The same keys with a different value, and one key fewer: kept.
+        add(5, dict(&[("Subtype", name("Type1")), ("Type", name("Font")), ("BaseFont", name("Courier"))]));
+        add(6, dict(&[("Type", name("Font")), ("Subtype", name("Type1"))]));
+        let merges = merge_duplicates(&objects, &HashSet::new());
+        let target = |n: u32| merges.canonical.get(&n).copied().unwrap_or(n);
+        assert_eq!(target(1), target(2));
+        assert_eq!(target(3), target(4));
+        for n in [5, 6] {
+            assert_eq!(target(n), n);
+            assert!(!merges.canonical.values().any(|&t| t == n));
+        }
+        assert_ne!(target(1), target(3));
     }
 }

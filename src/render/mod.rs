@@ -8,6 +8,7 @@
 //! system-font fallback, form XObjects, annotation appearances, optional
 //! content (hidden layers) and blend modes. Not yet: soft-mask groups.
 
+mod cff_fix;
 mod color;
 pub mod dark;
 mod function;

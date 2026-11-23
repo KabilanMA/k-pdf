@@ -2496,17 +2496,56 @@ impl Viewer {
         self.page_input = (page + 1).to_string();
     }
 
+    /// Zooms keeping the spot at the top middle of the view in place (or
+    /// the spot a pending jump is heading to).
     fn set_zoom(&mut self, zoom: f32) {
+        let anchor = if self.view_rect.is_positive() { self.view_rect.center_top() } else { Pos2::ZERO };
+        self.zoom_around(zoom, anchor);
+    }
+
+    /// Zooms keeping the document spot under `anchor` (a screen position,
+    /// such as the mouse pointer) where it is on screen. Pages are centred
+    /// across the view and the margins and gaps between pages don't scale,
+    /// so the spot is found on its page and placed again from there.
+    fn zoom_around(&mut self, zoom: f32, anchor: Pos2) {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         if (zoom - self.zoom).abs() < 1e-4 {
             return;
         }
-        // Keep the same spot of the document at the top of the view (or
-        // the spot a pending jump is heading to).
-        let ratio = zoom / self.zoom;
         let base = self.pending_offset.unwrap_or(self.last_offset);
-        self.pending_offset = Some(base * ratio);
+        if !self.view_rect.is_positive() {
+            // No layout yet: keep the top-left corner.
+            self.pending_offset = Some(base * (zoom / self.zoom));
+            self.zoom = zoom;
+            self.zoomed_at = Some(Instant::now());
+            return;
+        }
+        let at = anchor.clamp(self.view_rect.min, self.view_rect.max) - self.view_rect.min;
+        let spot = base + at;
+        let view_w = self.view_rect.width();
+        let (old_tops, old_content) = self.layout();
+        let old_zoom = self.zoom;
         self.zoom = zoom;
+        let (tops, content) = self.layout();
+        let ratio = zoom / old_zoom;
+
+        // Across: pages are centred, so scale the distance from the centre.
+        let x = content.x.max(view_w) / 2.0 + (spot.x - old_content.x.max(view_w) / 2.0) * ratio;
+        // Down: the same point on the same page; in a gap, the same
+        // distance below the page.
+        let y = match old_tops.partition_point(|&t| t <= spot.y).checked_sub(1) {
+            None => spot.y,
+            Some(i) => {
+                let height = self.doc.as_ref().map_or(0.0, |d| d.page_sizes[self.order[i]].y);
+                let within = spot.y - old_tops[i];
+                if within <= height * old_zoom {
+                    tops[i] + within * ratio
+                } else {
+                    tops[i] + height * zoom + (within - height * old_zoom)
+                }
+            }
+        };
+        self.pending_offset = Some((Vec2::new(x, y) - at).max(Vec2::ZERO));
         self.zoomed_at = Some(Instant::now());
     }
 
@@ -3637,11 +3676,15 @@ impl Viewer {
 
     fn pages(&mut self, ui: &mut egui::Ui) -> CommentAnchors {
         let mut anchors = CommentAnchors::default();
-        // Ctrl + mouse wheel zooms.
-        let zoom_delta = ui.input(|i| i.zoom_delta());
+        // Ctrl + mouse wheel (and pinching) zooms around the pointer. egui
+        // already spreads each wheel step over a few frames.
+        let (zoom_delta, pointer) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
         if zoom_delta != 1.0 && ui.ui_contains_pointer() {
             self.fit = Fit::None;
-            self.set_zoom(self.zoom * zoom_delta);
+            match pointer {
+                Some(p) => self.zoom_around(self.zoom * zoom_delta, p),
+                None => self.set_zoom(self.zoom * zoom_delta),
+            }
         }
         self.viewport_size = ui.available_size();
         self.apply_fit();
