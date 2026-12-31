@@ -19,6 +19,7 @@ mod form;
 mod icons;
 mod images;
 mod links;
+mod ocr_ui;
 mod password;
 mod positions;
 mod present;
@@ -166,6 +167,8 @@ enum Asked {
     Compress(u64, k_pdf::compress::CompressOptions),
     /// A photo or scan to take a signature from (for this tab).
     Signature(u64),
+    /// A custom folder containing OCR models.
+    OcrDir,
 }
 
 struct Screenshot {
@@ -207,6 +210,8 @@ struct Viewer {
     image_files: images::TempFiles,
     /// The file dialog that is open (see `dialog`).
     dialog: dialog::Dialog<Asked>,
+    /// The OCR models download & configuration dialog.
+    ocr_dialog: ocr_ui::OcrDialog,
     /// Signing: choosing a signature, or placing it (remembers last signature
     /// across tabs for the session).
     signing: signature::Signing,
@@ -265,6 +270,7 @@ impl Viewer {
             toolbar_widths: [None; 2],
             image_files: images::TempFiles::default(),
             dialog: dialog::Dialog::default(),
+            ocr_dialog: ocr_ui::OcrDialog::default(),
             signing: signature::Signing::default(),
             editor_fonts: editor::FontCache::default(),
             present: None,
@@ -659,7 +665,8 @@ impl Viewer {
     }
 
     fn open_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = dialog::FileRequest::new()
+            .set_title("Open files")
             .add_filter("PDF documents and images", &[&["pdf", "PDF"], images::IMAGE_EXTENSIONS].concat())
             .add_filter("PDF documents", &["pdf", "PDF"])
             .add_filter("Images", images::IMAGE_EXTENSIONS);
@@ -676,7 +683,8 @@ impl Viewer {
     }
 
     fn insert_file_dialog(&mut self, tab_id: u64, position: usize) {
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = dialog::FileRequest::new()
+            .set_title("Insert pages or images")
             .add_filter("PDF documents and images", &[&["pdf", "PDF"], images::IMAGE_EXTENSIONS].concat())
             .add_filter("PDF documents", &["pdf", "PDF"])
             .add_filter("Images (one page each)", images::IMAGE_EXTENSIONS);
@@ -687,7 +695,7 @@ impl Viewer {
     }
 
     fn add_images_dialog(&mut self, tab_id: u64, at: usize) {
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = dialog::FileRequest::new()
             .set_title("Add images or PDFs")
             .add_filter("Images and PDFs", &images::addable_extensions())
             .add_filter("Images", images::IMAGE_EXTENSIONS)
@@ -703,7 +711,7 @@ impl Viewer {
     }
 
     fn signature_file_dialog(&mut self, tab_id: u64) {
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = dialog::FileRequest::new()
             .set_title("Choose a photo or scan of your signature")
             .add_filter("Images and PDF documents", &[images::IMAGE_EXTENSIONS, &["pdf", "PDF"]].concat())
             .add_filter("Images", images::IMAGE_EXTENSIONS)
@@ -732,7 +740,10 @@ impl Viewer {
                 self.tabs[idx].images_after = Some(after);
             }
             _ => {
-                let mut dialog = rfd::FileDialog::new().add_filter("PDF documents", &["pdf"]).set_file_name(imgs.suggested_name());
+                let mut dialog = dialog::FileRequest::new()
+                    .set_title("Save PDF as")
+                    .add_filter("PDF documents", &["pdf"])
+                    .set_file_name(imgs.suggested_name());
                 if let Some(dir) = imgs.saved_to.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).or_else(|| imgs.folder()) {
                     dialog = dialog.set_directory(dir);
                 }
@@ -748,7 +759,7 @@ impl Viewer {
             return;
         }
         let Some(doc) = &self.tabs[idx].doc else { return };
-        let mut dialog = rfd::FileDialog::new().add_filter("PDF documents", &["pdf"]);
+        let mut dialog = dialog::FileRequest::new().set_title("Save as").add_filter("PDF documents", &["pdf"]);
         if self.tabs[idx].is_untitled() {
             dialog = dialog.set_file_name("Form.pdf");
         } else {
@@ -786,7 +797,8 @@ impl Viewer {
         self.tabs[idx].close_comment(&self.pool);
         let Some(doc) = &self.tabs[idx].doc else { return };
         let stem = doc.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = dialog::FileRequest::new()
+            .set_title("Save compressed PDF as")
             .add_filter("PDF documents", &["pdf"])
             .set_file_name(format!("{stem}-compressed.pdf"));
         if let Some(dir) = doc.path.parent() {
@@ -865,6 +877,33 @@ impl Viewer {
             Asked::Signature(tab_id) => {
                 if self.tab_index(tab_id) == Some(self.active) && self.tabs[self.active].doc.is_some() {
                     self.signing.open_file(&self.ctx, &first);
+                }
+            }
+            Asked::OcrDir => {
+                if let Some(action) = self.ocr_dialog.set_custom_dir(first) {
+                    self.handle_ocr_dialog_action(action);
+                }
+            }
+        }
+    }
+
+    fn handle_ocr_dialog_action(&mut self, action: ocr_ui::Action) {
+        match action {
+            ocr_ui::Action::BrowseDir(dir) => {
+                let mut dialog = dialog::FileRequest::new().set_title("Choose OCR models folder");
+                if let Some(dir) = dir.filter(|d| d.is_dir()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                self.dialog.pick_folder(&self.ctx, Asked::OcrDir, dialog);
+            }
+            ocr_ui::Action::Changed(settings) => {
+                worker::reload_ocr(settings);
+                for tab in &mut self.tabs {
+                    tab.ocr_text.clear();
+                    tab.ocr_requested.clear();
+                    if tab.search.open && tab.search.query.is_some() {
+                        tab.search.dirty = true;
+                    }
                 }
             }
         }
@@ -1096,7 +1135,7 @@ impl Viewer {
             self.tabs[idx].doc_name()
         );
         let mut choice = None;
-        let response = egui::Modal::new(egui::Id::new("replace-original")).show(ctx, |ui| {
+        let response = theme::modal("replace-original").show(ctx, |ui| {
             ui.set_max_width(400.0);
             ui.heading("Replace the original file?");
             ui.add_space(6.0);
@@ -1159,7 +1198,7 @@ impl Viewer {
             Cancel,
         }
         let mut choice = None;
-        let response = egui::Modal::new(egui::Id::new("unsaved-changes")).show(ctx, |ui| {
+        let response = theme::modal("unsaved-changes").show(ctx, |ui| {
             ui.set_max_width(400.0);
             ui.heading("Save changes?");
             ui.add_space(6.0);
@@ -1323,6 +1362,9 @@ impl Viewer {
     // ------------------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_in_app_open() {
+            return;
+        }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
 
         // Browser-style tab shortcuts work even when a field has focus.
@@ -1985,6 +2027,14 @@ impl Viewer {
                 self.tabs[self.active].show_info = !show_info;
                 ui.close();
             }
+            if ui
+                .button("OCR models…")
+                .on_hover_text("Download text-recognition models (including PP-OCRv6 Mobile) or choose a custom model folder")
+                .clicked()
+            {
+                self.ocr_dialog.open();
+                ui.close();
+            }
             ui.separator();
             ui.weak("Appearance");
             let mut dark = self.dark_pages;
@@ -2119,7 +2169,7 @@ impl Viewer {
             Some(Start::Open) => self.open_dialog(),
             Some(Start::BlankForm) => self.new_blank_form(),
             Some(Start::FormFromPdf) => {
-                let dialog = rfd::FileDialog::new()
+                let dialog = dialog::FileRequest::new()
                     .set_title("Choose a PDF to add form fields to")
                     .add_filter("PDF documents", &["pdf", "PDF"]);
                 self.dialog.pick(&self.ctx, Asked::OpenFor(Startup::Form), dialog);
@@ -2406,6 +2456,7 @@ impl eframe::App for Viewer {
         let mut compress_open = None;
         let mut add_images_req = None;
 
+        let file_dialog_open = self.dialog.is_in_app_open();
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let tab_id = tab.id;
             let pdf = tab.doc.is_some() && tab.images.is_none();
@@ -2413,7 +2464,10 @@ impl eframe::App for Viewer {
                 tab.comment_overlays(&ctx, &anchors, &self.pool);
             }
             if pdf {
-                let sig_action = self.signing.dialog(&ctx, tab.view_rect).or_else(|| self.signing.panel(&ctx, tab.view_rect));
+                let sig_action = self
+                    .signing
+                    .dialog(&ctx, tab.view_rect, file_dialog_open)
+                    .or_else(|| self.signing.panel(&ctx, tab.view_rect));
                 if let Some(action) = sig_action {
                     self.handle_signature_action(action);
                 }
@@ -2456,6 +2510,7 @@ impl eframe::App for Viewer {
                     Some(search::Action::Next) => tab.step_match(true),
                     Some(search::Action::Previous) => tab.step_match(false),
                     Some(search::Action::Close) => tab.close_search(&self.pool),
+                    Some(search::Action::OcrModels) => self.ocr_dialog.open(),
                     None => {}
                 }
             }
@@ -2492,8 +2547,15 @@ impl eframe::App for Viewer {
         }
 
         drop_highlight(&ctx);
+        if let Some(action) = self.ocr_dialog.poll() {
+            self.handle_ocr_dialog_action(action);
+        }
+        if let Some(action) = self.ocr_dialog.show(&ctx, file_dialog_open) {
+            self.handle_ocr_dialog_action(action);
+        }
         self.unsaved_prompt(&ctx);
         self.overwrite_prompt(&ctx);
+        self.dialog.show(&ctx, frame);
         self.take_screenshot(&ctx);
     }
 }

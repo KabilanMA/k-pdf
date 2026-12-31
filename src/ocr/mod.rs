@@ -12,7 +12,12 @@
 //! them as [`TextChar`]s in display points, like the page's own text, so
 //! searching and selecting work on them the same way.
 
+pub mod catalog;
+mod paddle;
+
 use std::path::{Path, PathBuf};
+
+pub use catalog::{MODELS, ModelFile, ModelId, ModelSpec, OcrSettings, sha256_hex, verify_file_sha256};
 
 use crate::document::{Document, Page};
 use crate::error::{Error, Result};
@@ -20,7 +25,7 @@ use crate::object::{Dictionary, Object};
 use crate::render::Renderer;
 use crate::text::TextChar;
 
-/// The networks' files: finding words, and reading them.
+/// The default (ocrs) networks' files: finding words, and reading them.
 pub const MODEL_FILES: [&str; 2] = ["text-detection.onnx", "text-recognition.onnx"];
 
 /// Pages are rendered for reading at this many pixels per point (180 dpi:
@@ -29,8 +34,14 @@ const SCALE: f64 = 2.5;
 /// … but no larger than this on their longer side.
 const MAX_SIDE: f64 = 3200.0;
 
+enum Engine {
+    Ocrs(ocrs::OcrEngine),
+    Paddle(Box<paddle::PaddleOcr>),
+}
+
 pub struct Ocr {
-    engine: ocrs::OcrEngine,
+    engine: Engine,
+    model_id: ModelId,
 }
 
 fn failed(e: impl std::fmt::Display) -> Error {
@@ -38,22 +49,60 @@ fn failed(e: impl std::fmt::Display) -> Error {
 }
 
 impl Ocr {
-    /// Loads the networks from `dir` (which holds [`MODEL_FILES`]).
+    /// Loads the default (`ocrs`) networks from `dir` (or auto-detects any
+    /// installed model in `dir` if `ocrs` files aren't present).
     pub fn load(dir: &Path) -> Result<Ocr> {
-        let model = |name: &str| rten::Model::load_file(dir.join(name)).map_err(|e| failed(format!("{name}: {e}")));
-        let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
-            detection_model: Some(model(MODEL_FILES[0])?),
-            recognition_model: Some(model(MODEL_FILES[1])?),
-            ..Default::default()
-        })
-        .map_err(failed)?;
-        Ok(Ocr { engine })
+        for id in ModelId::ALL {
+            if id.spec().is_present_in(dir) {
+                return Ocr::load_model(dir, id);
+            }
+        }
+        Ocr::load_model(dir, ModelId::Ocrs)
     }
 
-    /// Loads the networks from the first place they're found.
+    /// Loads a specific [`ModelId`] from `dir`.
+    pub fn load_model(dir: &Path, id: ModelId) -> Result<Ocr> {
+        let spec = id.spec();
+        match id {
+            ModelId::Ocrs => {
+                let model = |name: &str| rten::Model::load_file(dir.join(name)).map_err(|e| failed(format!("{name}: {e}")));
+                let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
+                    detection_model: Some(model(spec.files[0].name)?),
+                    recognition_model: Some(model(spec.files[1].name)?),
+                    ..Default::default()
+                })
+                .map_err(failed)?;
+                Ok(Ocr { engine: Engine::Ocrs(engine), model_id: id })
+            }
+            ModelId::PpOcrV6Tiny | ModelId::PpOcrV6Small => {
+                let det = dir.join(spec.files[0].name);
+                let rec = dir.join(spec.files[1].name);
+                let engine = paddle::PaddleOcr::load(&det, &rec)?;
+                Ok(Ocr { engine: Engine::Paddle(Box::new(engine)), model_id: id })
+            }
+        }
+    }
+
+    /// Loads the preferred model from `settings`, falling back to any other
+    /// installed model if the preferred one isn't present.
+    pub fn find_with(settings: &OcrSettings) -> Result<Ocr> {
+        let (dir, id) = find_active_model(settings).ok_or_else(|| Error::Image(not_installed()))?;
+        Ocr::load_model(&dir, id)
+    }
+
+    /// Loads the networks from the first place they're found, honouring saved
+    /// [`OcrSettings`] and `K_PDF_OCR_MODEL` / `K_PDF_OCR_MODELS`.
     pub fn find() -> Result<Ocr> {
-        let dir = find_models().ok_or_else(|| Error::Image(not_installed()))?;
-        Ocr::load(&dir)
+        let mut settings = OcrSettings::load();
+        if let Some(env_model) = std::env::var_os("K_PDF_OCR_MODEL").and_then(|v| v.to_str().and_then(ModelId::from_key)) {
+            settings.model = env_model;
+        }
+        Ocr::find_with(&settings)
+    }
+
+    /// Which model this engine is running.
+    pub fn model_id(&self) -> ModelId {
+        self.model_id
     }
 
     /// The text in an RGB image, line by line (`"\n"` between lines, `" "`
@@ -68,122 +117,115 @@ impl Ocr {
     /// image): words are found a tile at a time, and lines are read a few
     /// at a time.
     pub fn read(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextChar>> {
-        let (w, h) = (width as usize, height as usize);
-        let mut words = self.find_words(rgb, w, h)?;
-        let mut turned: Option<(Vec<u8>, Turn)> = None;
-        if let Some(angle) = text_angle(&self.engine, &words) {
-            let (pixels, turn) = rotate(rgb, w, h, angle);
-            // The words turn with the image (finding them again in the
-            // turned image gives the same).
-            words = words.iter().map(|r| turn.rect_forward(r)).collect();
-            turned = Some((pixels, turn));
+        match &self.engine {
+            Engine::Ocrs(engine) => read_ocrs(engine, rgb, width, height),
+            Engine::Paddle(engine) => engine.read(rgb, width, height),
         }
-        let (pixels, (tw, th)) = turned.as_ref().map_or((rgb, (w, h)), |(p, t)| (&p[..], t.size));
-        if upside_down(pixels, tw, th, &words) {
-            // Half a turn is the pixels in reverse order.
-            let pixels: Vec<u8> = pixels.chunks_exact(3).rev().flatten().copied().collect();
-            let turn = match turned.take() {
-                Some((_, t)) => t.and_half_turn(),
-                None => Turn::new((w, h), 0.0).and_half_turn(),
-            };
-            let flip = |r: &rten_imageproc::RotatedRect| {
-                let c = r.center();
-                rten_imageproc::RotatedRect::new(
-                    rten_imageproc::PointF::from_yx(th as f32 - c.y, tw as f32 - c.x),
-                    -r.up_axis(),
-                    r.width(),
-                    r.height(),
-                )
-            };
-            words = words.iter().map(flip).collect();
-            turned = Some((pixels, turn));
-        }
-        let lines = text_lines(&self.engine, &words);
-        let (pixels, turn) = match &turned {
-            Some((p, t)) => (&p[..], Some(t)),
-            None => (rgb, None),
-        };
-        let source = ocrs::ImageSource::from_bytes(pixels, (tw as u32, th as u32)).map_err(failed)?;
-        let input = self.engine.prepare_input(source).map_err(failed)?;
-        let mut read = Vec::with_capacity(lines.len());
-        for group in lines.chunks(LINES_AT_ONCE) {
-            read.extend(self.engine.recognize_text(&input, group).map_err(failed)?);
-        }
-        let mut out = Vec::new();
-        for line in read.into_iter().flatten() {
-            if !out.is_empty() {
-                out.push(TextChar { text: "\n".into(), rect: None });
-            }
-            for (i, word) in ocrs::TextItem::chars(&line).split(|c| c.char == ' ').filter(|w| !w.is_empty()).enumerate() {
-                if i > 0 {
-                    out.push(TextChar { text: " ".into(), rect: None });
-                }
-                let letters = same_case(word.iter().map(|c| c.char).collect());
-                for (c, letter) in word.iter().zip(letters) {
-                    let r = c.rect;
-                    let mut rect = [r.left() as f32, r.top() as f32, r.right() as f32, r.bottom() as f32];
-                    if let Some(turn) = turn {
-                        rect = turn.back(rect);
-                    }
-                    out.push(TextChar { text: letter.to_string(), rect: Some(rect) });
-                }
-            }
-        }
-        Ok(out)
     }
+}
 
-    /// The words' outlines. The word-finding network takes images of a
-    /// fixed size ([`DETECT_SIZE`]) and ocrs squeezes larger images into
-    /// it, which at 180 dpi shrinks a page's print to well under half its
-    /// width, so small print ran together. Instead the image is cut into
-    /// tiles that size (overlapping, so words on the edges are seen whole
-    /// by one of them); the network's verdicts are put together into a mask
-    /// of the whole image, and words are its connected parts, as in ocrs.
-    /// This also keeps the networks' working memory to one tile's.
-    fn find_words(&self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<rten_imageproc::RotatedRect>> {
-        use rten_tensor::prelude::*;
-        let xs = tiles(w, DETECT_SIZE.0);
-        let ys = tiles(h, DETECT_SIZE.1);
-        let mut mask = vec![false; w * h];
-        let threshold = self.engine.detection_threshold();
-        for (yi, &(y0, y1)) in ys.iter().enumerate() {
-            for (xi, &(x0, x1)) in xs.iter().enumerate() {
-                let mut tile = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
-                for y in y0..y1 {
-                    tile.extend_from_slice(&rgb[(y * w + x0) * 3..(y * w + x1) * 3]);
+fn read_ocrs(engine: &ocrs::OcrEngine, rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextChar>> {
+    let (w, h) = (width as usize, height as usize);
+    let mut words = find_words_ocrs(engine, rgb, w, h)?;
+    let mut turned: Option<(Vec<u8>, Turn)> = None;
+    if let Some(angle) = text_angle(engine, &words) {
+        let (pixels, turn) = rotate(rgb, w, h, angle);
+        words = words.iter().map(|r| turn.rect_forward(r)).collect();
+        turned = Some((pixels, turn));
+    }
+    let (pixels, (tw, th)) = turned.as_ref().map_or((rgb, (w, h)), |(p, t)| (&p[..], t.size));
+    if upside_down(pixels, tw, th, &words) {
+        let pixels: Vec<u8> = pixels.chunks_exact(3).rev().flatten().copied().collect();
+        let turn = match turned.take() {
+            Some((_, t)) => t.and_half_turn(),
+            None => Turn::new((w, h), 0.0).and_half_turn(),
+        };
+        let flip = |r: &rten_imageproc::RotatedRect| {
+            let c = r.center();
+            rten_imageproc::RotatedRect::new(
+                rten_imageproc::PointF::from_yx(th as f32 - c.y, tw as f32 - c.x),
+                -r.up_axis(),
+                r.width(),
+                r.height(),
+            )
+        };
+        words = words.iter().map(flip).collect();
+        turned = Some((pixels, turn));
+    }
+    let lines = text_lines(engine, &words);
+    let (pixels, turn) = match &turned {
+        Some((p, t)) => (&p[..], Some(t)),
+        None => (rgb, None),
+    };
+    let source = ocrs::ImageSource::from_bytes(pixels, (tw as u32, th as u32)).map_err(failed)?;
+    let input = engine.prepare_input(source).map_err(failed)?;
+    let mut read = Vec::with_capacity(lines.len());
+    for group in lines.chunks(LINES_AT_ONCE) {
+        read.extend(engine.recognize_text(&input, group).map_err(failed)?);
+    }
+    let mut out = Vec::new();
+    for line in read.into_iter().flatten() {
+        if !out.is_empty() {
+            out.push(TextChar { text: "\n".into(), rect: None });
+        }
+        for (i, word) in ocrs::TextItem::chars(&line).split(|c| c.char == ' ').filter(|w| !w.is_empty()).enumerate() {
+            if i > 0 {
+                out.push(TextChar { text: " ".into(), rect: None });
+            }
+            let letters = same_case(word.iter().map(|c| c.char).collect());
+            for (c, letter) in word.iter().zip(letters) {
+                let r = c.rect;
+                let mut rect = [r.left() as f32, r.top() as f32, r.right() as f32, r.bottom() as f32];
+                if let Some(turn) = turn {
+                    rect = turn.back(rect);
                 }
-                if blank(&tile) {
-                    continue;
-                }
-                let source = ocrs::ImageSource::from_bytes(&tile, ((x1 - x0) as u32, (y1 - y0) as u32)).map_err(failed)?;
-                let input = self.engine.prepare_input(source).map_err(failed)?;
-                let probability = self.engine.detect_text_pixels(&input).map_err(failed)?.to_vec();
-                // The part of the tile nearer to its middle than to the
-                // next tile's.
-                let (cx0, cx1) = core(&xs, xi);
-                let (cy0, cy1) = core(&ys, yi);
-                for y in cy0..cy1 {
-                    let row = &probability[(y - y0) * (x1 - x0)..][..x1 - x0];
-                    for x in cx0..cx1 {
-                        mask[y * w + x] = row[x - x0] > threshold;
-                    }
+                out.push(TextChar { text: letter.to_string(), rect: Some(rect) });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn find_words_ocrs(engine: &ocrs::OcrEngine, rgb: &[u8], w: usize, h: usize) -> Result<Vec<rten_imageproc::RotatedRect>> {
+    use rten_tensor::prelude::*;
+    let xs = tiles(w, DETECT_SIZE.0);
+    let ys = tiles(h, DETECT_SIZE.1);
+    let mut mask = vec![false; w * h];
+    let threshold = engine.detection_threshold();
+    for (yi, &(y0, y1)) in ys.iter().enumerate() {
+        for (xi, &(x0, x1)) in xs.iter().enumerate() {
+            let mut tile = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
+            for y in y0..y1 {
+                tile.extend_from_slice(&rgb[(y * w + x0) * 3..(y * w + x1) * 3]);
+            }
+            if blank(&tile) {
+                continue;
+            }
+            let source = ocrs::ImageSource::from_bytes(&tile, ((x1 - x0) as u32, (y1 - y0) as u32)).map_err(failed)?;
+            let input = engine.prepare_input(source).map_err(failed)?;
+            let probability = engine.detect_text_pixels(&input).map_err(failed)?.to_vec();
+            let (cx0, cx1) = core(&xs, xi);
+            let (cy0, cy1) = core(&ys, yi);
+            for y in cy0..cy1 {
+                let row = &probability[(y - y0) * (x1 - x0)..][..x1 - x0];
+                for x in cx0..cx1 {
+                    mask[y * w + x] = row[x - x0] > threshold;
                 }
             }
         }
-        let mask = rten_tensor::NdTensorView::from_data([h, w], &mask[..]);
-        let words = rten_imageproc::find_contours(mask, rten_imageproc::RetrievalMode::External)
-            .iter()
-            .filter_map(|outline| {
-                let points: Vec<_> = outline.iter().map(|p| p.to_f32()).collect();
-                let mut rect = rten_imageproc::min_area_rect(&rten_imageproc::simplify_polygon(&points, 2.0))?;
-                // The network marks a little less than the whole word.
-                rect.resize(rect.width() + 6.0, rect.height() + 6.0);
-                Some(rect)
-            })
-            .filter(|r| r.area() >= 100.0)
-            .collect();
-        Ok(contrasting(words, rgb, w, h))
     }
+    let mask = rten_tensor::NdTensorView::from_data([h, w], &mask[..]);
+    let words = rten_imageproc::find_contours(mask, rten_imageproc::RetrievalMode::External)
+        .iter()
+        .filter_map(|outline| {
+            let points: Vec<_> = outline.iter().map(|p| p.to_f32()).collect();
+            let mut rect = rten_imageproc::min_area_rect(&rten_imageproc::simplify_polygon(&points, 2.0))?;
+            rect.resize(rect.width() + 6.0, rect.height() + 6.0);
+            Some(rect)
+        })
+        .filter(|r| r.area() >= 100.0)
+        .collect();
+    Ok(contrasting(words, rgb, w, h))
 }
 
 /// Leaves out the "words" with hardly any contrast: at full size the
@@ -553,14 +595,16 @@ pub fn release_memory() {
 }
 
 /// Where the networks' files are looked for, in order:
+/// - `custom_dir` (when configured by the user);
 /// - the folder in `K_PDF_OCR_MODELS`;
 /// - `models` next to the program (Windows and Linux packages), `../share/k-pdf/models`
 ///   (installed under a prefix) and `../Resources/models` (the macOS app);
-/// - the user's data folder: `~/.local/share/k-pdf/models` (or under
-///   `$XDG_DATA_HOME`), `~/Library/Application Support/k-pdf/models`, or
-///   `%LOCALAPPDATA%\k-pdf\models`.
-pub fn model_dirs() -> Vec<PathBuf> {
+/// - the user's data folder.
+pub fn model_dirs_with(custom_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(d) = custom_dir {
+        dirs.push(d.to_path_buf());
+    }
     if let Some(d) = std::env::var_os("K_PDF_OCR_MODELS") {
         dirs.push(PathBuf::from(d));
     }
@@ -573,6 +617,10 @@ pub fn model_dirs() -> Vec<PathBuf> {
         dirs.push(d);
     }
     dirs
+}
+
+pub fn model_dirs() -> Vec<PathBuf> {
+    model_dirs_with(None)
 }
 
 /// The user's own models folder (where `fetch-ocr-models.sh` puts them).
@@ -591,16 +639,41 @@ pub fn user_models_dir() -> Option<PathBuf> {
     }
 }
 
-/// The first of [`model_dirs`] that has both files.
-pub fn find_models() -> Option<PathBuf> {
-    model_dirs().into_iter().find(|d| MODEL_FILES.iter().all(|f| d.join(f).is_file()))
+/// Finds the first directory containing all files for `id`.
+pub fn find_model(id: ModelId, custom_dir: Option<&Path>) -> Option<PathBuf> {
+    let spec = id.spec();
+    model_dirs_with(custom_dir).into_iter().find(|d| spec.is_present_in(d))
 }
 
-/// What to tell users when the models aren't there.
+/// Resolves which `(dir, ModelId)` should be used for `settings`: prefers
+/// `settings.model`, then falls back to any other installed model.
+pub fn find_active_model(settings: &OcrSettings) -> Option<(PathBuf, ModelId)> {
+    let custom = settings.custom_dir.as_deref();
+    if let Some(dir) = find_model(settings.model, custom) {
+        return Some((dir, settings.model));
+    }
+    for id in ModelId::ALL {
+        if id != settings.model
+            && let Some(dir) = find_model(id, custom)
+        {
+            return Some((dir, id));
+        }
+    }
+    None
+}
+
+/// The first directory holding any installed OCR model (honouring saved
+/// [`OcrSettings`]).
+pub fn find_models() -> Option<PathBuf> {
+    let settings = OcrSettings::load();
+    find_active_model(&settings).map(|(dir, _)| dir)
+}
+
+/// What to tell users when no OCR models are installed.
 pub fn not_installed() -> String {
     let dir = user_models_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "a models folder next to k-pdf".into());
     format!(
-        "the text-recognition models aren't installed: put {} and {} in {dir} (packaging/fetch-ocr-models.sh downloads them)",
+        "no text-recognition models are installed: download one from “OCR models…” in the ⋯ menu, or put {} and {} in {dir}",
         MODEL_FILES[0], MODEL_FILES[1]
     )
 }

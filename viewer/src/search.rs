@@ -62,6 +62,8 @@ pub enum Action {
     Next,
     Previous,
     Close,
+    /// Open the OCR models configuration/download dialog.
+    OcrModels,
 }
 
 impl Search {
@@ -219,15 +221,19 @@ impl Search {
                         if toggle(ui, &mut self.whole_words, "ab|", "Whole words only") {
                             action = Some(Action::Changed);
                         }
-                        let mut images = !self.skip_images;
+                        let mut images = ocr && !self.skip_images;
                         let tip = if ocr {
-                            "Also find words in images: scanned pages, photos and pictures (read with text recognition, which can get a letter wrong now and then)"
+                            "Also find words in images: scanned pages, photos and pictures (read with text recognition; configure models in the ⋯ menu)"
                         } else {
-                            "Finding words in images needs the text-recognition models, which aren't installed"
+                            "No OCR models installed — click to download or choose a model folder"
                         };
-                        if ui.add_enabled_ui(ocr, |ui| toggle(ui, &mut images, "Images", tip)).inner {
-                            self.skip_images = !images;
-                            action = Some(Action::Changed);
+                        if toggle(ui, &mut images, "Images", tip) {
+                            if ocr {
+                                self.skip_images = !images;
+                                action = Some(Action::Changed);
+                            } else {
+                                action = Some(Action::OcrModels);
+                            }
                         }
                         if icons::button(ui, Icon::Close, None, false, true).on_hover_text("Close (Esc)").clicked() {
                             action = Some(Action::Close);

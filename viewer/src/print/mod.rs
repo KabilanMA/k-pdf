@@ -432,7 +432,7 @@ impl Print {
         // In a narrow window the preview is left out.
         let room = ctx.content_rect().width() - 60.0;
         let with_preview = room >= 760.0;
-        let modal = egui::Modal::new(egui::Id::new("print")).show(ctx, |ui| {
+        let modal = crate::theme::modal("print").show(ctx, |ui| {
             ui.set_width(if with_preview { 760.0 } else { room.clamp(300.0, 430.0) });
             ui.heading("Print");
             ui.add_space(8.0);

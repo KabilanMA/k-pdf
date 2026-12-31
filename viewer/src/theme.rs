@@ -199,6 +199,12 @@ const LINUX_FONTS: &[&str] = &[
     "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
 ];
 
+/// A modal dialog that opens immediately (without egui's default fade-in delay).
+pub fn modal(id: &str) -> egui::Modal {
+    let id = egui::Id::new(id);
+    egui::Modal::new(id).area(egui::Modal::default_area(id).fade_in(false))
+}
+
 /// A button in the accent color, for a dialog's main action.
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = palette(ui);

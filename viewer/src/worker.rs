@@ -507,16 +507,53 @@ fn next_job(st: &State) -> Option<usize> {
     st.jobs.iter().position(|j| !(reading && matches!(j, Job::Ocr { .. })))
 }
 
-/// The text-recognition engine, loaded the first time it's needed.
-fn ocr_engine() -> Result<Arc<k_pdf::ocr::Ocr>, String> {
-    static ENGINE: OnceLock<Result<Arc<k_pdf::ocr::Ocr>, String>> = OnceLock::new();
-    ENGINE.get_or_init(|| k_pdf::ocr::Ocr::find().map(Arc::new).map_err(|e| e.to_string())).clone()
+struct OcrCache {
+    settings: k_pdf::ocr::OcrSettings,
+    engine: Option<Result<Arc<k_pdf::ocr::Ocr>, String>>,
+    available: bool,
 }
 
-/// Whether text in images can be read (the models are installed).
+fn ocr_cache() -> &'static Mutex<OcrCache> {
+    static CACHE: OnceLock<Mutex<OcrCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let settings = k_pdf::ocr::OcrSettings::load();
+        let available = k_pdf::ocr::find_active_model(&settings).is_some();
+        Mutex::new(OcrCache { settings, engine: None, available })
+    })
+}
+
+/// The text-recognition engine, loaded lazily the first time it's needed and
+/// reloaded whenever the user changes the OCR model or directory.
+fn ocr_engine() -> Result<Arc<k_pdf::ocr::Ocr>, String> {
+    let settings = {
+        let guard = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(res) = &guard.engine {
+            return res.clone();
+        }
+        guard.settings.clone()
+    };
+    let loaded = k_pdf::ocr::Ocr::find_with(&settings).map(Arc::new).map_err(|e| e.to_string());
+    let mut guard = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.settings == settings {
+        guard.engine = Some(loaded.clone());
+        guard.available = loaded.is_ok() || k_pdf::ocr::find_active_model(&guard.settings).is_some();
+    }
+    loaded
+}
+
+/// Replaces the OCR settings and drops any loaded engine so the next OCR job
+/// uses the newly selected model/location immediately without restarting.
+pub fn reload_ocr(settings: k_pdf::ocr::OcrSettings) {
+    let available = k_pdf::ocr::find_active_model(&settings).is_some();
+    let mut guard = ocr_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.settings = settings;
+    guard.engine = None;
+    guard.available = available;
+}
+
+/// Whether any text-recognition model is currently installed.
 pub fn ocr_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| k_pdf::ocr::find_models().is_some())
+    ocr_cache().lock().unwrap_or_else(|e| e.into_inner()).available
 }
 
 fn page_total(docs: &[Opened]) -> usize {

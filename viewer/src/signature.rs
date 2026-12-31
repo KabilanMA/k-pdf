@@ -303,7 +303,7 @@ impl Signing {
     }
 
     /// The dialog for choosing the signature, while it is open.
-    pub fn dialog(&mut self, ctx: &egui::Context, view: Rect) -> Option<Action> {
+    pub fn dialog(&mut self, ctx: &egui::Context, view: Rect, child_dialog_open: bool) -> Option<Action> {
         self.poll(ctx);
         if let Fonts::Finding(rx) = &self.fonts {
             match rx.try_recv() {
@@ -324,7 +324,7 @@ impl Signing {
         let mut close = false;
         let mut use_it: Option<Lifted> = None;
         let last = self.last.clone();
-        let modal = egui::Modal::new(Id::new("signature")).show(ctx, |ui| {
+        let modal = crate::theme::modal("signature").show(ctx, |ui| {
             let width = (view.width() - 80.0).clamp(320.0, 820.0);
             ui.set_width(width);
             ui.heading("Add a signature");
@@ -404,7 +404,7 @@ impl Signing {
         if std::mem::take(&mut c.pick) {
             action = Some(Action::PickFile);
         }
-        if modal.should_close() || close {
+        if (!child_dialog_open && modal.should_close()) || close {
             self.stage = Stage::Off;
         }
         if let Some(lifted) = use_it {

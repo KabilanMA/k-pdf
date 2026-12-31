@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use eframe::egui::{self, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
 use crate::icons::{self, Icon};
 
@@ -97,7 +97,7 @@ impl Prompt {
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let mut answer = None;
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let modal = egui::Modal::new(Id::new("password")).show(ctx, |ui| {
+        let modal = crate::theme::modal("password").show(ctx, |ui| {
             ui.set_width(380.0);
             let p = crate::theme::palette(ui);
             ui.horizontal(|ui| {

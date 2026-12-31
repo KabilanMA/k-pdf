@@ -17,7 +17,7 @@ use k_pdf::{Link, LinkTarget, TextChar};
 use crate::icons::{self, Icon};
 use crate::selection::{Caret, CaretStep, Move, Selection};
 use crate::worker::{DocInfo, Pool, Reply};
-use crate::{comments, compress, crop, editor, fields, form, images, links, password, positions, print, redact, rotate, search, selection, sidebar, signature, tabs, theme, titlebar};
+use crate::{comments, compress, crop, editor, fields, form, images, links, password, positions, print, redact, rotate, search, selection, sidebar, signature, tabs, theme};
 
 /// Space around and between pages (points).
 pub const MARGIN: f32 = 16.0;
@@ -771,7 +771,7 @@ impl Tab {
         let parsed = crop::parse_pages(text, count);
         let mut delete = None;
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::new("delete-pages")).show(ctx, |ui| {
+        let modal = theme::modal("delete-pages").show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Delete pages");
             ui.add_space(8.0);
@@ -2298,31 +2298,25 @@ impl Tab {
         }
         rows.extend(doc.metadata.iter().map(|(k, v)| (k.to_string(), v.clone())));
 
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Document info")
-            .with_inner_size([480.0, 360.0])
-            .with_min_inner_size([260.0, 160.0])
-            .with_decorations(titlebar::NATIVE);
-        let mut open = true;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("document-info"), builder, |ui, _class| {
-            let ctx = ui.ctx().clone();
-            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
-                open = false;
-            }
-            titlebar::resize_edges(&ctx);
-            egui::Panel::top("info-title").exact_size(32.0).show(ui, |ui| {
-                titlebar::drag_area(ui, ui.max_rect());
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(10.0);
-                    ui.strong("Document info");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), titlebar::close_button);
-                });
+        let mut close = false;
+        let max_h = (ctx.content_rect().height() - 150.0).clamp(160.0, 380.0);
+        let modal = theme::modal("document-info").show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 480.0));
+            ui.heading("Document info");
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                info_rows(ui, &rows);
             });
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| info_rows(ui, &rows));
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
             });
         });
-        self.show_info = open;
+        if close || modal.should_close() {
+            self.show_info = false;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

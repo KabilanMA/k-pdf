@@ -63,7 +63,7 @@ impl Compress {
         }
         let mut action = None;
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::new("compress")).show(ctx, |ui| {
+        let modal = crate::theme::modal("compress").show(ctx, |ui| {
             ui.set_width(440.0);
             ui.heading("Compress");
             ui.add_space(6.0);

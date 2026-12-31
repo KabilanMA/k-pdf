@@ -10,7 +10,7 @@
 //! so the file keeps its passwords and permissions.
 
 mod aes;
-mod hash;
+pub(crate) mod hash;
 
 use crate::error::{Error, Result};
 use crate::object::{Dictionary, Object, Stream};

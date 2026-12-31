@@ -61,16 +61,6 @@ pub fn window_buttons(ui: &mut egui::Ui) {
     }
 }
 
-/// Just a close button, for secondary windows.
-pub fn close_button(ui: &mut egui::Ui) {
-    if NATIVE {
-        return;
-    }
-    if icon_button(ui, Icon::Close, "Close").clicked() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Icon {
     Minimize,
