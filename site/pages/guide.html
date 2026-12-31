@@ -1,4 +1,4 @@
-<!-- k-pdf guide: how to read, listen, search, edit, sign, scan and compress PDFs | Step-by-step illustrated guide to k-pdf: browser-style tabs, Read Aloud neural voices, RTL and CJK text, multilingual OCR models, accurate ICC colors and smooth gradients, quality-based compression, editing, forms, signatures, scanning, redaction and CLI. -->
+<!-- k-pdf guide: how to read, listen, search, edit, sign, scan and compress PDFs | Step-by-step illustrated guide to k-pdf: opening files in tabs, reading aloud, finding words in scans in multiple languages, editing text, highlighting, forms, signatures, scanning, redacting, compressing, printing and more. -->
 <div class="wrap guide-layout">
   <nav class="toc" aria-label="Guide contents">
     <button class="toc-toggle" aria-expanded="false">Contents</button>
@@ -8,7 +8,7 @@
       </div>
       <div class="toc-group">
         <h2>Getting started</h2>
-        <a href="#install">Install</a>
+        <a href="#install">Install and update</a>
         <a href="#open">Open a file</a>
         <a href="#tabs">Tabs</a>
         <a href="#toolbar">The toolbar</a>
@@ -18,8 +18,7 @@
         <a href="#reading">Read and move around</a>
         <a href="#read-aloud">Read aloud</a>
         <a href="#search">Find words</a>
-        <a href="#ocr-models">Multilingual OCR models</a>
-        <a href="#languages-colors">RTL, CJK &amp; accurate colors</a>
+        <a href="#ocr-models">Scan languages</a>
         <a href="#dark-pages">Dark pages</a>
         <a href="#password">Password-protected files</a>
       </div>
@@ -62,10 +61,10 @@
 
   <article class="guide">
     <h1>The k-pdf guide</h1>
-    <p class="intro">How to install k-pdf and use every feature, step by step. On a Mac, press <kbd>Cmd</kbd> wherever this guide says <kbd>Ctrl</kbd>. Click any screenshot to view it full size.</p>
+    <p class="intro">How to install k-pdf and use each of its features, step by step. On a Mac, press <kbd>Cmd</kbd> wherever this guide says <kbd>Ctrl</kbd>. Click any screenshot to see it full size.</p>
 
     <section id="install">
-      <h2>Install</h2>
+      <h2>Install and update</h2>
       <p>Download k-pdf {{version}} for your system from the <a href="index.html#download">download section</a> or the <a href="{{release_url}}">release page</a>, then follow the steps for your system.</p>
       <div class="os-tabs" role="tablist" aria-label="System">
         <button role="tab" id="tab-windows" data-os="windows" aria-controls="panel-windows">Windows</button>
@@ -101,9 +100,11 @@ cd k-pdf-*-linux-x86_64
         </ol>
         <p class="tip"><strong>Tip:</strong> <code>sudo PREFIX=/usr/local ./install.sh</code> installs it for all users, and <code>./install.sh --uninstall</code> removes it.</p>
       </div>
-      <p>The downloads include the default text-recognition models used to find words in Latin-script scans and photos, so there is nothing else to install. Additional language packs for <a href="#ocr-models">multilingual OCR</a> and <a href="#read-aloud">Read Aloud voices</a> can be downloaded in one click inside the app.</p>
-      <h3>Automatic updates</h3>
-      <p>You never need to uninstall and reinstall k-pdf when a new version comes out. k-pdf silently checks GitHub Releases in the background (you can turn this off at any time) and shows an <strong>Update v…</strong> button in the toolbar whenever a newer release is available—or choose <strong>Check for updates…</strong> in the <strong>⋯</strong> menu at any time. Clicking <strong>Update and restart</strong> downloads the release, verifies its SHA-256 checksum, replaces the installed binaries in place (keeping your settings, reading positions, OCR models, and voices), and reopens your tabs. From the command line, run <code>k-pdf-cli update</code> (or <code>k-pdf-cli update --check</code>).</p>
+      <p>Everything needed to read, edit, and search English and European scans is already included. Extra <a href="#ocr-models">scan languages</a> and <a href="#read-aloud">Read Aloud voices</a> can be downloaded inside the app whenever you need them.</p>
+
+      <h3>Updating to a new version</h3>
+      <p>You never need to uninstall and reinstall k-pdf when a new version comes out. k-pdf checks for updates automatically (you can turn this off anytime) and shows an <strong>Update</strong> button in the toolbar when a newer version is ready. You can also choose <strong>Check for updates…</strong> in the <strong>⋯</strong> menu at any time.</p>
+      <p>Click <strong>Update and restart</strong> to install the new version in place. Your settings, reading positions, downloaded voices, and scan languages are all kept, and your open tabs reopen automatically.</p>
     </section>
 
     <section id="open">
@@ -113,18 +114,18 @@ cd k-pdf-*-linux-x86_64
         <li><strong>Open a PDF or images</strong>: <strong>Choose a file…</strong> opens a PDF, or JPEG, PNG, GIF, BMP, TIFF and WebP images to make into a PDF.</li>
         <li><strong>Create a form</strong>: start from a <strong>Blank page</strong>, or <strong>From a PDF…</strong> you have, such as a scanned paper form.</li>
       </ul>
-      <p>You can also drop files anywhere on the window, press <kbd>Ctrl</kbd>+<kbd>O</kbd>, or use the folder button at the top left. File and folder choosers (like <strong>Open</strong>, <strong>Save as…</strong>, and <strong>Compress…</strong>) open an instant in-app chooser with live search and breadcrumbs, with a <strong>System dialog…</strong> button if you prefer your OS picker.</p>
+      <p>You can also drop files anywhere on the window, press <kbd>Ctrl</kbd>+<kbd>O</kbd>, or use the folder button at the top left. If you prefer your computer's standard file picker, click <strong>System dialog…</strong> inside the file chooser.</p>
       {{shot:start|The start screen offers to open a file or to create a form.}}
     </section>
 
     <section id="tabs">
       <h2>Work with multiple files in tabs</h2>
-      <p>Open several PDFs at once from the file chooser (<kbd>Ctrl</kbd>+<kbd>O</kbd>), by dropping them on the window, or from the command line (<code>k-pdf a.pdf b.pdf</code>). Each file opens in its own horizontal tab across the top of the window, like a web browser:</p>
+      <p>Open several PDFs at once from the file chooser (<kbd>Ctrl</kbd>+<kbd>O</kbd>), by dropping them on the window, or from the command line (<code>k-pdf a.pdf b.pdf</code>). Each file opens in its own tab across the top of the window, like a web browser:</p>
       <ul>
         <li>Click a tab to switch to it, or use <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> (<kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd> jumps straight to a tab).</li>
         <li>Click <strong>+</strong> or press <kbd>Ctrl</kbd>+<kbd>T</kbd> to open a new tab; drag a tab left or right to reorder it.</li>
         <li>Click <strong>×</strong>, middle-click a tab, or press <kbd>Ctrl</kbd>+<kbd>W</kbd> to close it. Right-click a tab to close other tabs or tabs to the right, and press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> to reopen a tab you closed.</li>
-        <li>A blue dot on a tab means it has unsaved changes. Background tabs load only when you switch to them, so opening many files stays fast and light on memory.</li>
+        <li>A blue dot on a tab means it has unsaved changes.</li>
       </ul>
       {{shot:tabs|Several PDFs open side by side in horizontal browser-style tabs.}}
     </section>
@@ -135,11 +136,11 @@ cd k-pdf-*-linux-x86_64
       <ul>
         <li><strong>Open</strong> and <strong>Save</strong>, then <strong>Undo</strong> and <strong>Redo</strong>.</li>
         <li>The editing tools: <strong>Edit text</strong>, <strong>Crop</strong>, <strong>Rotate</strong>, <strong>Redact</strong>, <strong>Form</strong>, <strong>Comment</strong> and <strong>Sign</strong>.</li>
-        <li>Viewing and listening aids that don't change the document: <strong>Search</strong>, <strong>Read aloud</strong> (the speaker), <strong>Sidebar</strong> and <strong>Dark pages</strong>.</li>
+        <li>Reading aids that don't change the document: <strong>Search</strong>, <strong>Read aloud</strong> (the speaker), <strong>Sidebar</strong> and <strong>Dark pages</strong>.</li>
         <li><strong>Clean up scanned pages</strong> (the sparkle) and <strong>Present</strong>.</li>
         <li>The file name (with a dot when there are unsaved changes) and the <strong>⋯</strong> menu with <strong>Save as</strong>, <strong>Delete pages</strong>, <strong>Insert pages or images</strong>, <strong>Print</strong>, <strong>Compress</strong>, <strong>OCR models…</strong>, <strong>Read aloud voices…</strong>, <strong>Check for updates…</strong>, <strong>Document info</strong> and the theme.</li>
       </ul>
-      <p>Hover over a button to see its name and shortcut. Page navigation and zoom float at the bottom of the window, with buttons to fit the page's width or the whole page.</p>
+      <p>Hover over a button to see its name. Page navigation and zoom float at the bottom of the window, with buttons to fit the page's width or the whole page.</p>
       {{shot:read|A document open in k-pdf, with page thumbnails on the left and the zoom bar at the bottom.}}
     </section>
 
@@ -148,7 +149,7 @@ cd k-pdf-*-linux-x86_64
       <ul>
         <li>Scroll with the mouse wheel or touchpad. The arrows and page number in the bottom bar move between pages; type a number to jump to that page.</li>
         <li>Zoom with <kbd>Ctrl</kbd> and the mouse wheel, <kbd>Ctrl</kbd>+<kbd>+</kbd>/<kbd>-</kbd> or the bottom bar. <kbd>Ctrl</kbd>+<kbd>0</kbd> fits the page width and <kbd>Ctrl</kbd>+<kbd>9</kbd> the whole page.</li>
-        <li>Select text by dragging over it (including across pages, or with <kbd>Shift</kbd>+click and <kbd>Shift</kbd>+arrows) and copy it with <kbd>Ctrl</kbd>+<kbd>C</kbd>. Selection follows natural reading order across multi-column layouts, right-to-left lines, and vertical CJK columns.</li>
+        <li>Select text by dragging over it (including across pages, or with <kbd>Shift</kbd>+click and <kbd>Shift</kbd>+arrows) and copy it with <kbd>Ctrl</kbd>+<kbd>C</kbd>. Right-to-left documents (Arabic, Hebrew, Persian, Urdu) and Chinese, Japanese, and Korean documents — including vertical pages — select and copy in natural reading order.</li>
         <li>Double-click a link to go to that part of the document; <kbd>Ctrl</kbd>+click a web link to open it in your browser.</li>
         <li>k-pdf remembers where you stopped. Next time, the file opens at the same page and spot, even after closing the app.</li>
       </ul>
@@ -159,41 +160,38 @@ cd k-pdf-*-linux-x86_64
 
     <section id="read-aloud">
       <h2>Read aloud</h2>
-      <p>Listen to any PDF with natural, expressive offline neural voices — no cloud account or internet connection required after downloading a voice.</p>
+      <p>Listen to any PDF with natural-sounding voices. Everything runs offline on your computer once a voice is downloaded.</p>
       <ol>
-        <li>Click the speaker button in the toolbar (or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>) to open the floating Read Aloud bar.</li>
-        <li>The first time, click <strong>Voices…</strong> to pick and download a voice model.</li>
-        <li>Choose <strong>Content</strong> or <strong>Everything</strong>, adjust playback speed or speaker, and click <strong>Play</strong>. The spoken sentence stays highlighted and turns pages automatically.</li>
+        <li>Click the speaker button in the toolbar (or press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>) to open the Read Aloud bar.</li>
+        <li>The first time, click <strong>Voices…</strong> to pick and download a voice.</li>
+        <li>Choose <strong>Content</strong> or <strong>Everything</strong>, adjust the reading speed or voice if you like, and click <strong>Play</strong>. The sentence being read stays highlighted and turns pages automatically.</li>
       </ol>
 
-      <h3>Content mode vs. Everything mode</h3>
+      <h3>Content vs. Everything</h3>
       <ul>
-        <li><strong>Content (recommended for papers &amp; books)</strong> — reads only the document's real prose with natural intonation and pauses at headings. Automatically skips running headers and footers, page and margin line numbers, all citation styles (<code>[1, 2, 14–18]</code>, <code>(Smith et al., 2024)</code>, superscript footnotes), spoken section numbers (e.g., reads “Background and Motivation” instead of “2.1 Background and Motivation”), tables, charts, figures, diagrams, code listings, display equations and reference lists, while de-hyphenating and flowing sentences smoothly across columns and pages.</li>
-        <li><strong>Everything</strong> — reads every line of text on every page as it appears.</li>
+        <li><strong>Content</strong> (best for articles, papers, and books) — reads only the main text, skipping headers, footers, page numbers, citations, footnotes, section numbers, tables, figures, equations, and reference lists so it listens like an audiobook.</li>
+        <li><strong>Everything</strong> — reads every word on every page exactly as it appears.</li>
       </ul>
 
       <h3>Start reading from anywhere</h3>
       <ul>
-        <li><strong>Current page:</strong> click <strong>Play</strong> in the floating bar, or right-click anywhere on a page and choose <strong>Read from page N</strong>.</li>
-        <li><strong>Any spot on a page:</strong> right-click the exact sentence or paragraph and choose <strong>Read from here</strong>.</li>
-        <li><strong>Selected text:</strong> drag over any passage and click <strong>Read</strong> in the selection bar.</li>
+        <li><strong>Current page:</strong> click <strong>Play</strong>, or right-click anywhere on a page and choose <strong>Read from page N</strong>.</li>
+        <li><strong>A specific sentence:</strong> right-click where you want to begin and choose <strong>Read from here</strong>.</li>
+        <li><strong>Selected text:</strong> highlight any passage and click <strong>Read</strong> in the selection bar.</li>
       </ul>
 
-      <h3>Voice models &amp; automatic hardware scan</h3>
-      <p>Open <strong>Voices…</strong> in the Read Aloud bar (or the <strong>⋯</strong> menu) to see an automatic scan of your <strong>CPU, RAM, GPU/VRAM, and free disk space</strong>. Every model shows a clear compatibility rating for your machine (including CPU fallback for larger models) so you know what runs smoothly before downloading:</p>
+      <h3>Choosing a voice</h3>
+      <p>Open <strong>Voices…</strong> in the Read Aloud bar (or the <strong>⋯</strong> menu). k-pdf automatically checks your computer and marks which voices will run smoothly on your machine:</p>
       <div class="table-wrap"><table>
-        <thead><tr><th>Model</th><th>Runtime</th><th>Size</th><th>Highlights</th></tr></thead>
+        <thead><tr><th>Voice</th><th>Download</th><th>Works best on</th><th>What it's like</th></tr></thead>
         <tbody>
-          <tr><td><strong>Supertonic 2</strong></td><td>Built-in pure Rust (CPU)</td><td>~265 MB</td><td>44.1 kHz studio speech with 10 natural speakers (F1–F5, M1–M5), fast on any CPU</td></tr>
-          <tr><td><strong>Kokoro-82M v1.0</strong></td><td>Built-in pure Rust (CPU)</td><td>~325 MB</td><td>24 kHz audiobook-grade prosody with 8 US/UK voices (Heart, Bella, Michael, Emma…)</td></tr>
-          <tr><td><strong>Piper VITS</strong></td><td>Built-in pure Rust (CPU)</td><td>~63 MB</td><td>Compact, ultra-fast voices (Lessac US, Ryan US, Cori UK) for low-RAM systems</td></tr>
-          <tr><td><strong>Chatterbox</strong></td><td>Auto-managed GPU / CPU</td><td>~2 GB</td><td>Expressive studio speech with emotion control; one-click auto-install &amp; launch</td></tr>
-          <tr><td><strong>Orpheus 3B</strong></td><td>Auto-managed GPU / CPU</td><td>~3.5 GB</td><td>Human-like conversational prosody and natural pauses</td></tr>
-          <tr><td><strong>F5-TTS</strong></td><td>Auto-managed GPU / CPU</td><td>~1.4 GB</td><td>Flow-matching natural narration with smooth phrasing</td></tr>
-          <tr><td><strong>Sesame CSM-1B</strong></td><td>Auto-managed GPU / CPU</td><td>~2.5 GB</td><td>Context-aware conversational speech model</td></tr>
+          <tr><td><strong>Supertonic 2</strong></td><td>~265 MB</td><td>Any computer</td><td>Crisp, natural speech with 10 speakers (5 female, 5 male)</td></tr>
+          <tr><td><strong>Kokoro-82M</strong></td><td>~325 MB</td><td>Any computer</td><td>Warm, audiobook-style reading with 8 US &amp; UK voices</td></tr>
+          <tr><td><strong>Piper</strong></td><td>~63 MB</td><td>Any computer</td><td>Smallest download and fastest response (US &amp; UK voices)</td></tr>
+          <tr><td><strong>Chatterbox, Orpheus, F5-TTS &amp; CSM</strong></td><td>1.4–3.5 GB</td><td>Computers with a dedicated GPU (also runs on CPU)</td><td>Studio-grade expressive narration with one-click setup inside the app</td></tr>
         </tbody>
       </table></div>
-      <p class="tip"><strong>One-click setup:</strong> built-in CPU models download with SHA-256 verification and work right away. For heavier GPU/CPU models (Chatterbox, Orpheus 3B, F5-TTS, CSM-1B), click <strong>Auto-install &amp; set up</strong> — k-pdf creates an isolated local environment automatically, starts the model when you press Play, and stops it when Read Aloud closes.</p>
+      <p class="tip"><strong>Tip:</strong> if you're not sure where to start, try <strong>Kokoro-82M</strong> or <strong>Supertonic 2</strong> — both download in one click and run smoothly on any laptop or desktop.</p>
     </section>
 
     <section id="search">
@@ -203,49 +201,31 @@ cd k-pdf-*-linux-x86_64
         <li>Type what you're looking for. Every match in the document is highlighted, and the box shows how many there are.</li>
         <li>Press <kbd>Enter</kbd> (or <kbd>F3</kbd>) for the next match and <kbd>Shift</kbd>+<kbd>Enter</kbd> for the previous one.</li>
       </ol>
-      <p><strong>Aa</strong> matches upper and lower case exactly, and <strong>ab|</strong> finds whole words only. Search ignores line breaks (including wrapped Chinese and Japanese phrases like <code>机器\n学习</code>), normalizes typographic quotes, ligatures, fullwidth characters, and Arabic/Hebrew diacritics and presentation forms.</p>
-      <p>With <strong>Images</strong> on, k-pdf also reads the text in scanned pages, photos and pictures — even when scanned crooked, sideways or upside down — and highlights matches right on the scan. After scanning, you can select and copy text from scanned pages too.</p>
+      <p><strong>Aa</strong> matches upper and lower case exactly, and <strong>ab|</strong> finds whole words only. Search finds phrases even when they wrap across lines, and works across English, European, right-to-left (Arabic, Hebrew, Persian, Urdu), and Chinese, Japanese, and Korean documents.</p>
+      <p>With <strong>Images</strong> on, k-pdf also reads the text in scanned pages, photos and pictures — even if they're crooked, sideways or upside down — and highlights matches right on the scan. After that, you can select and copy text on scanned pages too.</p>
       {{shot:search|Searching for "stream" highlights all 20 matches; the current one is orange.}}
     </section>
 
     <section id="ocr-models">
-      <h2>Multilingual OCR models</h2>
-      <p>k-pdf ships with <strong>ocrs</strong> for fast Latin-script scan recognition, and lets you switch to pure-Rust <strong>PaddleOCR</strong> models for Chinese, Japanese, Korean, Arabic, Persian, Urdu, Cyrillic, and Devanagari scans — all running offline on CPU with SHA-256 verification.</p>
+      <h2>Scan languages</h2>
+      <p>Searching and copying text in English and European scans works out of the box. If you work with scanned PDFs in other languages, you can add a language pack inside the app:</p>
       <ol>
         <li>Open the <strong>⋯</strong> menu and choose <strong>OCR models…</strong>.</li>
-        <li>Optionally choose a custom <strong>Model folder</strong> (or keep the default user data folder).</li>
-        <li>Pick a language model from the dropdown to inspect its languages, download size, license and files, then click <strong>Download</strong>. Once downloaded, click <strong>Use this model</strong>.</li>
+        <li>Pick the language pack you need from the list and click <strong>Download</strong>.</li>
+        <li>Once it finishes, click <strong>Use this model</strong> (you can switch back anytime, or choose a custom folder to store downloads).</li>
       </ol>
       <div class="table-wrap"><table>
-        <thead><tr><th>Model</th><th>Languages &amp; scripts</th><th>Download</th><th>CLI key</th></tr></thead>
+        <thead><tr><th>Language pack</th><th>Languages supported</th><th>Download</th></tr></thead>
         <tbody>
-          <tr><td><strong>ocrs (Default)</strong></td><td>English &amp; European Latin scripts</td><td>~12 MB</td><td><code>ocrs</code></td></tr>
-          <tr><td><strong>PP-OCRv6 Mobile (Tiny)</strong></td><td>Chinese, English &amp; 47 Latin languages (fastest)</td><td>~6.3 MB</td><td><code>pp-ocrv6-tiny</code></td></tr>
-          <tr><td><strong>PP-OCRv6 Mobile (Small)</strong></td><td>Chinese, Japanese (horizontal &amp; vertical), English &amp; 47 Latin</td><td>~31 MB</td><td><code>pp-ocrv6-small</code></td></tr>
-          <tr><td><strong>PP-OCRv5 Mobile (Korean)</strong></td><td>Korean (Hangul) &amp; English</td><td>~23 MB*</td><td><code>pp-ocr-korean</code></td></tr>
-          <tr><td><strong>PP-OCRv3 Mobile (Arabic — RTL)</strong></td><td>Arabic, Persian (Farsi), Urdu &amp; digits/Latin</td><td>~19 MB*</td><td><code>pp-ocr-arabic</code></td></tr>
-          <tr><td><strong>PP-OCRv5 Mobile (Cyrillic)</strong></td><td>Russian, Ukrainian, Belarusian, Bulgarian &amp; English</td><td>~18 MB*</td><td><code>pp-ocr-cyrillic</code></td></tr>
-          <tr><td><strong>PP-OCRv3 Mobile (Devanagari)</strong></td><td>Hindi, Marathi, Nepali, Sanskrit &amp; digits/Latin</td><td>~19 MB*</td><td><code>pp-ocr-devanagari</code></td></tr>
+          <tr><td><strong>Default (ocrs)</strong></td><td>English and European languages (included)</td><td>~12 MB</td></tr>
+          <tr><td><strong>Chinese &amp; Latin (Tiny)</strong></td><td>Chinese, English and 47 European languages (fastest)</td><td>~6 MB</td></tr>
+          <tr><td><strong>Chinese, Japanese &amp; Latin</strong></td><td>Chinese, Japanese (horizontal &amp; vertical), English and 47 European languages</td><td>~31 MB</td></tr>
+          <tr><td><strong>Korean</strong></td><td>Korean and English</td><td>~23 MB</td></tr>
+          <tr><td><strong>Arabic, Persian &amp; Urdu</strong></td><td>Arabic, Persian (Farsi), Urdu and numbers/English</td><td>~19 MB</td></tr>
+          <tr><td><strong>Cyrillic</strong></td><td>Russian, Ukrainian, Belarusian, Bulgarian and English</td><td>~18 MB</td></tr>
+          <tr><td><strong>Devanagari</strong></td><td>Hindi, Marathi, Nepali, Sanskrit and numbers/English</td><td>~19 MB</td></tr>
         </tbody>
       </table></div>
-      <p class="tip"><strong>Shared detector:</strong> models marked with <strong>*</strong> share the 9.9 MB <code>PP-OCRv6_det_small.onnx</code> detector with PP-OCRv6 Small, so installing additional language packs only downloads their recognizer and dictionary (~8–13 MB each). Removing one pack keeps the shared detector if another installed pack needs it.</p>
-    </section>
-
-    <section id="languages-colors">
-      <h2>RTL, CJK text &amp; accurate colors</h2>
-      <h3>Right-to-left &amp; Chinese, Japanese, Korean text</h3>
-      <ul>
-        <li><strong>Arabic, Hebrew, Persian &amp; Urdu:</strong> visual-order PDF lines are automatically reordered to logical reading order for selection, copying, and search, while embedded English words and numbers stay left-to-right and paired brackets mirror accurately. Multi-column RTL pages read right-to-left, and Arabic/Hebrew presentation forms (including Lam-Alef ligatures), diacritics (tashkeel / niqqud), and Alef variants are normalized automatically when searching.</li>
-        <li><strong>Chinese, Japanese &amp; Korean (horizontal &amp; vertical):</strong> full support for vertical writing mode (<code>WMode 1</code> / <code>Identity-V</code> with <code>/DW2</code> and <code>/W2</code> metrics) — vertical CJK pages render top-to-bottom, select and read columns right-to-left, and highlight search matches cleanly along vertical columns or across line breaks.</li>
-        <li><strong>Script-aware font fallback:</strong> when a PDF omits embedded CJK, Arabic, or Hebrew fonts, k-pdf automatically substitutes an appropriate installed system font (Simplified Chinese, Traditional Chinese, Japanese, Korean, Arabic, or Hebrew) — including per-character fallback for mixed-script documents.</li>
-      </ul>
-
-      <h3>Accurate colors &amp; smooth gradients</h3>
-      <ul>
-        <li><strong>ICC v2/v4 color profiles:</strong> embedded <code>ICCBased</code> profiles (Gray, RGB such as Display P3 and Adobe RGB, CMYK, and Lab), page <code>DefaultGray</code>/<code>DefaultRGB</code>/<code>DefaultCMYK</code> overrides, PDF rendering intents (<code>ri</code>), and profiles embedded inside JPEG 2000 and untagged JPEG images are converted accurately to sRGB.</li>
-        <li><strong>Calibrated CIE spaces:</strong> <code>CalGray</code>, <code>CalRGB</code>, and <code>Lab</code> color spaces use full gamma/matrix formulas and Bradford chromatic adaptation from arbitrary white points (such as D50) to sRGB D65.</li>
-        <li><strong>Smooth gradients (all 7 PDF shading types):</strong> axial and radial two-circle conical gradients (with exact <code>/Extend</code>, stitching breakpoints, and <code>/Background</code>), 2D function-based shadings (with multilinear sampled-function interpolation), Gouraud-shaded free-form and lattice triangle meshes, and Coons &amp; tensor-product bicubic Bézier patch meshes all render smoothly without flat-color approximations.</li>
-      </ul>
     </section>
 
     <section id="dark-pages">
@@ -419,18 +399,18 @@ cd k-pdf-*-linux-x86_64
 
     <section id="compress">
       <h2>Compress</h2>
-      <p>Choose <strong>Compress…</strong> in the <strong>⋯</strong> menu to save a smaller copy (unsaved changes are included). Pick an <strong>Image quality</strong> preset depending on whether you want pixel-identical archiving or a much smaller file for email and sharing:</p>
+      <p>Choose <strong>Compress…</strong> in the <strong>⋯</strong> menu to save a smaller copy (unsaved changes are included). Pick an <strong>Image quality</strong> preset depending on what you need:</p>
       <div class="table-wrap"><table>
-        <thead><tr><th>Preset</th><th>Target DPI</th><th>JPEG quality</th><th>Best for</th></tr></thead>
+        <thead><tr><th>Preset</th><th>Best for</th></tr></thead>
         <tbody>
-          <tr><td><strong>Lossless</strong></td><td>Original</td><td>Unchanged</td><td>Pixel-identical archiving (merges duplicates, recompresses streams, lossless MozJPEG)</td></tr>
-          <tr><td><strong>High</strong></td><td>300 DPI</td><td>85</td><td>Printing and sharp photo-heavy reports</td></tr>
-          <tr><td><strong>Medium</strong></td><td>150 DPI</td><td>75</td><td>Everyday reading, email attachments and sharing (big size savings)</td></tr>
-          <tr><td><strong>Low</strong></td><td>96 DPI</td><td>60</td><td>Strict upload limits and quick screen previews</td></tr>
-          <tr><td><strong>Custom…</strong></td><td>Any DPI</td><td>1–100</td><td>Exact control over image resolution and quality</td></tr>
+          <tr><td><strong>Lossless</strong></td><td>Keeping every photo pixel-for-pixel identical while trimming file size</td></tr>
+          <tr><td><strong>High (300 DPI)</strong></td><td>Printing and sharp photo-heavy documents</td></tr>
+          <tr><td><strong>Medium (150 DPI)</strong></td><td>Email attachments and everyday sharing — much smaller files</td></tr>
+          <tr><td><strong>Low (96 DPI)</strong></td><td>Strict upload limits and quick on-screen previews</td></tr>
+          <tr><td><strong>Custom…</strong></td><td>Choosing your own image resolution and quality</td></tr>
         </tbody>
       </table></div>
-      <p>Text, vector graphics, transparency masks, 1-bit scans, links and form fields are never downsampled, and k-pdf only replaces an image when the re-encoded version is genuinely smaller. Enabling <strong>Brotli</strong> shrinks files further, though many PDF readers cannot open PDF 2.0 Brotli files yet.</p>
+      <p>Text, drawings, links, and form fields always stay sharp. Turning on <strong>Brotli</strong> makes files smaller still, though many other PDF readers can't open Brotli files yet.</p>
       {{shot:compress|Compress saves a smaller copy, losslessly or by shrinking images with a choice of quality.}}
     </section>
 
@@ -475,28 +455,21 @@ cd k-pdf-*-linux-x86_64
 
     <section id="cli">
       <h2>Command line</h2>
-      <p>k-pdf comes with <code>k-pdf-cli</code> for scripts and batch jobs: merge, reorder, crop, redact, compress, fill in forms, sign, make PDFs from images or scan photos, extract text, search scans, plan Read Aloud narration, synthesize speech, and more. A few examples:</p>
+      <p>k-pdf comes with <code>k-pdf-cli</code> for scripts and batch jobs: merge, reorder, crop, redact, compress, fill in forms, sign, make PDFs from images or scan photos, extract text, search scans, save spoken audio, and update k-pdf. A few examples:</p>
 <pre><code>k-pdf-cli merge    combined.pdf a.pdf b.pdf
 k-pdf-cli redact   in.pdf out.pdf --text "Jane Doe"
 k-pdf-cli compress in.pdf smaller.pdf
-k-pdf-cli compress in.pdf smallest.pdf --best             # lossless, smallest
-k-pdf-cli compress in.pdf shared.pdf --quality medium     # shrink images (high, medium, low, --dpi, --jpeg-quality)
+k-pdf-cli compress in.pdf shared.pdf --quality medium     # shrink photos (high, medium, low)
 k-pdf-cli images   album.pdf photo1.jpg drawing.png
 k-pdf-cli scan     receipts.pdf photo1.jpg photo2.jpg --mode bw
 k-pdf-cli scan     clean-notes.pdf notes.pdf --handwriting
 k-pdf-cli search   scanned.pdf "invoice number"
-k-pdf-cli ocr      scanned.pdf --page 1                   # text read from images (uses selected OCR model)
-k-pdf-cli read     paper.pdf --mode content               # inspect Read Aloud Content-mode sentences
-k-pdf-cli voices                                          # scan CPU/RAM/GPU and show voice compatibility
-k-pdf-cli voices   setup chatterbox                       # auto-install a managed studio TTS runtime
-k-pdf-cli speak    "Hello world." out.wav --model kokoro-82m --speaker af_heart
 k-pdf-cli text     paper.pdf                              # all the text
 k-pdf-cli fill     form.pdf out.pdf "Name=Ada Lovelace" "Agree=on"
 k-pdf-cli sign     contract.pdf signed.pdf 2 72 640 150 --text "Jane Doe" --ink blue
 k-pdf-cli text     locked.pdf --password "the password"
 k-pdf-cli decrypt  locked.pdf unlocked.pdf --password "the password"
-k-pdf-cli update   --check                                # check for a newer release
-k-pdf-cli update                                          # download and update k-pdf in place</code></pre>
+k-pdf-cli update                                          # update k-pdf to the latest version</code></pre>
       <p>Run <code>k-pdf-cli --help</code> for everything it can do. On Linux the installer puts it on your path; on Windows it is next to <code>k-pdf.exe</code>; on macOS it is inside the app.</p>
     </section>
 
@@ -507,9 +480,7 @@ k-pdf-cli update                                          # download and update 
 cd k-pdf
 cargo build --release --workspace
 ./target/release/k-pdf
-packaging/fetch-ocr-models.sh                        # default Latin OCR models (~12 MB)
-packaging/fetch-ocr-models.sh --model pp-ocrv6-small # optional: Chinese, Japanese &amp; Latin OCR
-packaging/fetch-ocr-models.sh --model pp-ocr-arabic  # optional: Arabic/Persian/Urdu (or korean, cyrillic, devanagari)</code></pre>
+packaging/fetch-ocr-models.sh    # once: default models for reading text in scans</code></pre>
       <p>On Linux, <code>packaging/linux/install.sh --link</code> adds your build to the applications menu. How k-pdf works inside is in the <a href="{{repo_url}}/blob/master/TECHNICAL.md">technical documentation</a>.</p>
     </section>
   </article>
