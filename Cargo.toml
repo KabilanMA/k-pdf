@@ -34,6 +34,7 @@ image-webp = { version = "0.2.4", optional = true }
 # fearless_simd (and hayro-ccitt for JBIG2's MMR coding).
 hayro-jbig2 = { version = "0.4.0", optional = true, default-features = false, features = ["simd"] }
 hayro-jpeg2000 = { version = "0.5.0", optional = true, default-features = false, features = ["simd"] }
+moxcms = { version = "0.8.1", optional = true }
 tiny-skia = { version = "0.12.0", optional = true }
 ttf-parser = { version = "0.25.1", optional = true }
 # Reading text in images (feature "ocr"): the ocrs engine and the rten
@@ -41,14 +42,14 @@ ttf-parser = { version = "0.25.1", optional = true }
 # with Rust 1.89 (later versions need 1.94). The networks' files are
 # shipped next to the program (see src/ocr.rs).
 ocrs = { version = "0.12.2", optional = true, default-features = false, features = ["onnx"] }
-rten = { version = "0.24.0", optional = true, default-features = false, features = ["onnx_format", "random"] }
+rten = { version = "0.24.0", optional = true, default-features = false, features = ["onnx_format", "random", "fft"] }
 rten-imageproc = { version = "0.24.0", optional = true }
 rten-tensor = { version = "0.24.0", optional = true }
 
 [features]
 default = ["render", "compress", "ocr", "tts"]
 # Page rasterization. Disable with `--no-default-features` for a reader-only build.
-render = ["dep:tiny-skia", "dep:ttf-parser", "dep:fontdb", "dep:hayro-jbig2", "dep:hayro-jpeg2000"]
+render = ["dep:tiny-skia", "dep:ttf-parser", "dep:fontdb", "dep:hayro-jbig2", "dep:hayro-jpeg2000", "dep:moxcms"]
 # Lossless file compression (`compress`); JPEG results are checked with
 # the JPEG decoder in src/jpeg.
 compress = ["dep:brotli", "dep:libdeflater", "dep:mozjpeg-sys", "dep:image-webp"]

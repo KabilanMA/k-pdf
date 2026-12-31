@@ -89,11 +89,13 @@ COMMANDS:
              corner as shown), or every occurrence of some words (all pages, or e.g.
              \"1,3-5\"): text, image pixels, shapes and annotations there are removed
              and a black box is drawn in their place
-    compress Make a smaller copy without losing anything: duplicates merged, streams
-             recompressed (libdeflate, on all cores). --best tries harder: the highest
-             Deflate level and JPEGs optimized losslessly (MozJPEG; --no-jpeg skips
-             this), several times slower. --brotli also allows Brotli compression (PDF
-             2.0 extension): smaller still, but many PDF readers can't open such files
+    compress Make a smaller copy: duplicates merged, streams recompressed (libdeflate,
+             on all cores). Lossless by default; --best tries harder (highest Deflate
+             level and lossless MozJPEG optimization; --no-jpeg skips this). --quality
+             lossless|high|medium|low (or --dpi N and --jpeg-quality 1-100) shrinks and
+             re-encodes photos/raster images for much smaller files while keeping text
+             and vectors razor-sharp. --brotli also allows Brotli compression (PDF 2.0
+             extension): smaller still, but many PDF readers can't open such files
     search   Find words: each place with its page and the text around it. Case and
              line breaks are ignored (--case matches case; --words whole words
              only). Text in images (scans, photos, figures) is read too, unless
@@ -101,7 +103,11 @@ COMMANDS:
     ocr      Print the text read in the images of each page (or one page)
     read     Plan speech units for Read Aloud (--mode content (default) skips headers,
              footers, page numbers, diagrams and references; --mode everything reads all text)
-    speak    Synthesize text to a WAV file using an installed neural voice model
+    voices   Scan this machine's hardware (CPU, RAM, GPU/VRAM) and show Read Aloud voice
+             model compatibility, details, and setup; `voices setup <id>` auto-installs a
+             managed runtime (chatterbox, orpheus-3b, f5-tts, csm-1b)
+    speak    Synthesize text to a WAV file using an installed CPU model (supertonic-2,
+             kokoro-82m, piper-*) or auto-managed runtime (chatterbox, orpheus-3b, f5-tts, csm-1b)
     images   Make a PDF from images kept as they are, one page per image (JPEG, PNG,
              GIF, BMP, TIFF or WebP). JPEGs are copied in unchanged
     scan     Make a PDF from photos of pages (JPEG, PNG, GIF, BMP, TIFF or WebP), one
@@ -162,6 +168,7 @@ fn main() -> ExitCode {
         Some("search") if args.len() >= 3 => search(&args[1..]),
         Some("ocr") if args.len() >= 2 => ocr(&args[1..]),
         Some("read") if args.len() >= 2 => read_cmd(&args[1..]),
+        Some("voices") => voices_cmd(&args[1..]),
         Some("speak") if args.len() >= 3 => speak_cmd(&args[1..]),
         Some("-V" | "--version") => {
             println!("k-pdf-cli {}", env!("CARGO_PKG_VERSION"));
@@ -512,13 +519,45 @@ fn compress(args: &[String]) -> CliResult {
         return Err("the output must be a different file than the input".into());
     }
     let mut options = k_pdf::compress::CompressOptions::default();
-    for flag in &args[2..] {
-        match flag.as_str() {
+    let mut custom_dpi: Option<u16> = None;
+    let mut custom_jpeg_q: Option<u8> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
             "--brotli" => options.brotli = true,
             "--no-jpeg" => options.jpeg = false,
             "--best" => options.effort = k_pdf::compress::Effort::Best,
+            "--quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("--quality needs lossless, high, medium or low")?;
+                options.images = k_pdf::compress::ImageQuality::from_id(v)
+                    .ok_or("unknown --quality (expected lossless, high, medium or low)")?;
+            }
+            "--dpi" => {
+                i += 1;
+                let v = args.get(i).ok_or("--dpi needs a number (0 = keep original resolution)")?;
+                custom_dpi = Some(v.parse::<u16>().map_err(|_| "invalid --dpi value")?);
+            }
+            "--jpeg-quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("--jpeg-quality needs a number from 1 to 100")?;
+                let q = v.parse::<u8>().map_err(|_| "invalid --jpeg-quality value")?;
+                if !(1..=100).contains(&q) {
+                    return Err("--jpeg-quality must be between 1 and 100".into());
+                }
+                custom_jpeg_q = Some(q);
+            }
             other => return Err(format!("unknown option {other}").into()),
         }
+        i += 1;
+    }
+    if custom_dpi.is_some() || custom_jpeg_q.is_some() {
+        let base_dpi = options.images.max_dpi().map_or(150u16, |d| d.round() as u16);
+        let base_q = options.images.jpeg_quality().unwrap_or(75);
+        options.images = k_pdf::compress::ImageQuality::Custom {
+            max_dpi: custom_dpi.unwrap_or(base_dpi),
+            jpeg_quality: custom_jpeg_q.unwrap_or(base_q),
+        };
     }
     if options.brotli {
         eprintln!("warning: {}", BROTLI_WARNING);
@@ -530,8 +569,8 @@ fn compress(args: &[String]) -> CliResult {
     file.flush()?;
     let pct = 100.0 * (1.0 - report.size as f64 / before.max(1) as f64);
     println!(
-        "wrote {output}: {before} → {} bytes ({pct:.1}% smaller); {} streams recompressed ({} JPEGs, {} with Brotli), {} duplicates merged",
-        report.size, report.streams, report.jpegs, report.brotli_streams, report.duplicates
+        "wrote {output}: {before} → {} bytes ({pct:.1}% smaller); {} streams recompressed ({} images shrunk, {} lossless JPEGs, {} with Brotli), {} duplicates merged",
+        report.size, report.streams, report.images_shrunk, report.jpegs, report.brotli_streams, report.duplicates
     );
     if options.brotli && report.brotli_streams == 0 {
         println!("(Brotli didn't make any stream smaller, so the file stays compatible with every reader)");
@@ -1235,24 +1274,126 @@ fn read_cmd(args: &[String]) -> CliResult {
 }
 
 #[cfg(feature = "tts")]
+fn voices_cmd(args: &[String]) -> CliResult {
+    let mut settings = k_pdf::tts::TtsSettings::load();
+    let probe_dir = settings.custom_dir.clone().or_else(k_pdf::tts::user_voices_dir);
+    let hw = k_pdf::tts::HardwareReport::scan(probe_dir.as_deref());
+
+    // `k-pdf-cli voices setup <model-id>` — automatic isolated runtime setup.
+    if args.first().is_some_and(|s| s == "setup") {
+        let model_arg = args
+            .get(1)
+            .ok_or("usage: k-pdf-cli voices setup <chatterbox|orpheus-3b|f5-tts|csm-1b>")?;
+        let id = k_pdf::tts::VoiceModelId::from_id(model_arg)
+            .ok_or("unknown voice model id (try: chatterbox, orpheus-3b, f5-tts, csm-1b)")?;
+        let target_dir = probe_dir
+            .ok_or("could not determine voices directory; set K_PDF_TTS_MODELS")?;
+        let compat = hw.evaluate(id.spec());
+        println!("[{}] {}", compat.status.badge(), compat.headline);
+        for n in &compat.notes {
+            println!("  • {n}");
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let rt_dir = k_pdf::tts::setup_runtime(&target_dir, id, &hw, &cancel, |p| {
+            println!("[{}/{}] {} {}", p.step_index + 1, p.step_count, p.stage, p.detail);
+        })?;
+        settings.model = id;
+        settings.speaker = settings.effective_speaker_for(id);
+        let _ = settings.save();
+        println!(
+            "Ready! Installed {} in {} and set as active Read Aloud voice.",
+            id.spec().name,
+            rt_dir.display()
+        );
+        return Ok(());
+    }
+
+    let filter = args.first().and_then(|s| k_pdf::tts::VoiceModelId::from_id(s));
+
+    println!("Hardware scan:");
+    println!("  CPU:      {} threads · {} {} · {}", hw.cpu_cores, hw.arch, hw.simd, hw.cpu_name);
+    println!("  Memory:   {}", hw.ram_summary());
+    println!("  GPU/VRAM: {}", hw.gpu_summary());
+    if let Some(free_mb) = hw.free_disk_mb {
+        println!("  Disk:     {:.1} GB free in voices location", free_mb as f64 / 1024.0);
+    }
+    println!(
+        "  Helpers:  espeak-ng={}  python3={}  docker={}",
+        if hw.has_espeak { "yes" } else { "no" },
+        if hw.has_python { "yes" } else { "no" },
+        if hw.has_docker { "yes" } else { "no" },
+    );
+    println!();
+
+    for id in k_pdf::tts::VoiceModelId::ALL {
+        if let Some(f) = filter
+            && f != id
+        {
+            continue;
+        }
+        let spec = id.spec();
+        let compat = hw.evaluate(spec);
+        let status = match spec.backend {
+            k_pdf::tts::VoiceBackend::NativeCpu => {
+                if let Some(dir) = k_pdf::tts::find_voice_model(id, settings.custom_dir.as_deref()) {
+                    format!("installed in {}", dir.display())
+                } else {
+                    format!("not downloaded ({:.0} MB)", spec.total_bytes() as f64 / 1_000_000.0)
+                }
+            }
+            k_pdf::tts::VoiceBackend::LocalServer { .. } => {
+                if let Some(dir) = k_pdf::tts::find_managed_runtime(id, settings.custom_dir.as_deref()) {
+                    format!("installed (auto-starts) in {}", k_pdf::tts::runtime_dir(&dir, id).display())
+                } else {
+                    format!("not set up — run `k-pdf-cli voices setup {}`", id.id())
+                }
+            }
+        };
+        println!("[{}] {} ({}) — {}", compat.status.badge(), spec.name, id.id(), status);
+        println!("  Verdict:  {}", compat.headline);
+        for n in &compat.notes {
+            println!("  Note:     {n}");
+        }
+        println!("  Hardware: {}", spec.hardware.summary);
+        println!("  About:    {}", spec.what_to_know);
+        if filter.is_some() {
+            println!("  Setup:\n    {}", spec.setup_instructions.replace('\n', "\n    "));
+        }
+        println!();
+    }
+    if filter.is_none() {
+        println!("Tip: run `k-pdf-cli voices setup <model-id>` to auto-install a GPU/CPU runtime, or `k-pdf-cli voices <model-id>` for details.");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "tts"))]
+fn voices_cmd(_args: &[String]) -> CliResult {
+    Err("k-pdf-cli was built without the `tts` feature".into())
+}
+
+#[cfg(feature = "tts")]
 fn speak_cmd(args: &[String]) -> CliResult {
     let text = &args[0];
     let out_path = &args[1];
     let mut model: Option<k_pdf::tts::VoiceModelId> = None;
-    let mut speaker = "F1".to_string();
+    let mut speaker: Option<String> = None;
     let mut speed = 1.0f32;
     let mut dir: Option<std::path::PathBuf> = None;
+    let mut endpoint: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
             "--model" => {
                 i += 1;
                 let v = args.get(i).ok_or("--model needs a model id")?;
-                model = Some(k_pdf::tts::VoiceModelId::from_id(v).ok_or("unknown TTS model id")?);
+                model = Some(k_pdf::tts::VoiceModelId::from_id(v).ok_or(
+                    "unknown TTS model id (try: supertonic-2, kokoro-82m, piper-lessac, piper-ryan, piper-cori, chatterbox, orpheus-3b, f5-tts, csm-1b)",
+                )?);
             }
             "--speaker" => {
                 i += 1;
-                speaker = args.get(i).ok_or("--speaker needs a speaker id")?.clone();
+                speaker = Some(args.get(i).ok_or("--speaker needs a speaker id")?.clone());
             }
             "--speed" => {
                 i += 1;
@@ -1261,6 +1402,10 @@ fn speak_cmd(args: &[String]) -> CliResult {
             "--dir" => {
                 i += 1;
                 dir = Some(std::path::PathBuf::from(args.get(i).ok_or("--dir needs a path")?));
+            }
+            "--endpoint" => {
+                i += 1;
+                endpoint = Some(args.get(i).ok_or("--endpoint needs a URL")?.clone());
             }
             s => return Err(format!("unknown option: {s}").into()),
         }
@@ -1273,19 +1418,27 @@ fn speak_cmd(args: &[String]) -> CliResult {
     if let Some(d) = dir {
         settings.custom_dir = Some(d);
     }
+    if let Some(ep) = &endpoint {
+        settings.set_endpoint_for(settings.model, ep);
+    }
     let (voices_dir, id) = k_pdf::tts::find_active_voice_model(&settings)
-        .ok_or("no neural voice model installed; download one in k-pdf Read Aloud Voices")?;
-    let mut engine = k_pdf::tts::TtsEngine::load(&voices_dir, id, &speaker)?;
+        .ok_or("no neural voice model installed; download one in k-pdf Read Aloud Voices or run `k-pdf-cli voices`")?;
+    let eff_speaker = speaker.unwrap_or_else(|| settings.effective_speaker_for(id));
+    let ep_str = settings.endpoint_for(id);
+    let ep_opt = (!ep_str.is_empty()).then_some(ep_str.as_str());
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    let mut engine = k_pdf::tts::TtsEngine::load_with_endpoint(&voices_dir, id, &eff_speaker, ep_opt, &never_stop)?;
     let audio = engine.synthesize(text, speed)?;
     let wav = k_pdf::tts::encode_wav(&audio);
     std::fs::write(out_path, &wav)?;
     let dur = audio.samples.len() as f32 / audio.sample_rate.max(1) as f32;
     println!(
-        "wrote {out_path} ({:.2} s, {} Hz, {} samples, model={})",
+        "wrote {out_path} ({:.2} s, {} Hz, {} samples, model={}, speaker={})",
         dur,
         audio.sample_rate,
         audio.samples.len(),
-        id.id()
+        id.id(),
+        eff_speaker,
     );
     Ok(())
 }

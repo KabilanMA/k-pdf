@@ -74,10 +74,17 @@ impl Ocr {
                 .map_err(failed)?;
                 Ok(Ocr { engine: Engine::Ocrs(engine), model_id: id })
             }
-            ModelId::PpOcrV6Tiny | ModelId::PpOcrV6Small => {
+            ModelId::PpOcrV6Tiny
+            | ModelId::PpOcrV6Small
+            | ModelId::PpOcrKorean
+            | ModelId::PpOcrArabic
+            | ModelId::PpOcrCyrillic
+            | ModelId::PpOcrDevanagari => {
                 let det = dir.join(spec.files[0].name);
                 let rec = dir.join(spec.files[1].name);
-                let engine = paddle::PaddleOcr::load(&det, &rec)?;
+                let dict = spec.files.get(2).map(|f| dir.join(f.name));
+                let rtl = matches!(id, ModelId::PpOcrArabic);
+                let engine = paddle::PaddleOcr::load_with_dict(&det, &rec, dict.as_deref(), rtl)?;
                 Ok(Ocr { engine: Engine::Paddle(Box::new(engine)), model_id: id })
             }
         }

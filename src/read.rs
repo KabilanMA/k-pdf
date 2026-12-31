@@ -467,14 +467,17 @@ fn group_blocks(page: usize, lines: Vec<Line>) -> Vec<PageBlock> {
     let mut raw_blocks: Vec<Vec<Line>> = Vec::new();
     for line in lines {
         let lt = line.text.trim();
-        let starts_new_special =
-            detect_caption_kind(lt).is_some() || looks_like_subcaption(lt) || looks_like_table_footnote(lt);
+        let is_cap_start = detect_caption_kind(lt).is_some();
+        let is_heading_start =
+            looks_like_numbered_heading_line(lt) || split_run_in_numbered_heading(lt).is_some();
+        let starts_new_special = looks_like_subcaption(lt) || looks_like_table_footnote(lt);
         let attach = !starts_new_special
             && raw_blocks.last().is_some_and(|grp| {
                 let prev = grp.last().unwrap();
                 let pt = prev.text.trim();
                 // Don't glue normal prose onto a single-line heading/subcaption/caption unless it's continuing a multi-line caption.
                 let prev_is_cap = detect_caption_kind(grp[0].text.trim()).is_some();
+                let prev_is_standalone_heading = looks_like_numbered_heading_line(grp[0].text.trim());
                 if looks_like_subcaption(pt) && !grp.is_empty() && ends_sentence(pt) {
                     return false;
                 }
@@ -484,6 +487,24 @@ fn group_blocks(page: usize, lines: Vec<Line>) -> Vec<PageBlock> {
                 let below = line.bbox.top >= prev.bbox.top + 0.4 * prev.median_h.min(line.median_h);
                 let close_y = below && vertical_gap <= 0.85 * h;
                 let overlap_x = line.bbox.x_overlap(prev.bbox) > 0.0;
+                // A line starting with `Fig. 14.` / `Table 2.` normally starts a new
+                // caption block — EXCEPT when the previous line ends mid-sentence at
+                // the same font size and line spacing (e.g. "as shown in\nFig. 14.").
+                if is_cap_start && (prev_is_cap || ends_sentence(pt) || !same_size || !close_y || !overlap_x) {
+                    return false;
+                }
+                // Start a fresh block before a numbered section/subsection heading
+                // whenever we're not mid-sentence in a wrapped paragraph.
+                if is_heading_start
+                    && (prev_is_standalone_heading
+                        || prev_is_cap
+                        || ends_sentence(pt)
+                        || !same_size
+                        || !close_y
+                        || !overlap_x)
+                {
+                    return false;
+                }
                 if prev_is_cap {
                     // Captions may wrap across multiple lines OR split mid-line on an
                     // inline math symbol (e.g. `∑` in `Figure 14: ... (A_ij = ∑_k ...)`).
@@ -499,6 +520,26 @@ fn group_blocks(page: usize, lines: Vec<Line>) -> Vec<PageBlock> {
                     let wrapped_cont =
                         cap_same_size && below && vertical_gap <= 0.85 * h && line.bbox.x_overlap(cap_box) > 0.0;
                     return inline_cont || wrapped_cont;
+                }
+                // Don't glue body prose onto a standalone numbered heading line
+                // (`2.1 Preliminaries` followed by `Although prior works...`, or
+                // `2.1.1 GPU Foundations.` followed by the first paragraph). Run-in
+                // headings (`7.5.4 Sources of Speedup. To identify...`) DO keep their
+                // wrapped paragraph lines attached so plan_content can split head + body.
+                if prev_is_standalone_heading {
+                    if ends_sentence(pt) || grp.len() >= 2 {
+                        return false;
+                    }
+                    let next_words = lt.split_whitespace().count();
+                    let next_has_sentence_punct = lt.contains(',') || lt.contains(';') || lt.contains(". ");
+                    let looks_like_wrapped_heading = same_size
+                        && below
+                        && vertical_gap <= 0.35 * h
+                        && overlap_x
+                        && next_words <= 5
+                        && !next_has_sentence_punct
+                        && !ends_sentence(lt);
+                    return looks_like_wrapped_heading;
                 }
                 // Don't glue a code line onto a prose line or vice versa.
                 if looks_like_code_line(pt) != looks_like_code_line(lt) {
@@ -582,11 +623,16 @@ fn append_joining_hyphen(out: &mut String, next: &str) {
         return;
     }
     let next_starts_lower = next.chars().next().is_some_and(|c| c.is_lowercase());
+    let next_starts_upper = next.chars().next().is_some_and(|c| c.is_uppercase());
     let ends_soft_hyphen = out.ends_with('\u{00AD}');
     let ends_word_hyphen = (out.ends_with('-') || out.ends_with('\u{2010}'))
         && out.chars().rev().nth(1).is_some_and(|c| c.is_alphabetic());
     if next_starts_lower && (ends_soft_hyphen || ends_word_hyphen) {
         out.pop();
+        out.push_str(next);
+    } else if next_starts_upper && ends_word_hyphen {
+        // Line-wrapped hyphenated compound or CamelCase name (`Tile-\nSpGEMM`,
+        // `Light-\nGBM`, `Needleman-\nWunsch`): keep hyphen without inserting a space.
         out.push_str(next);
     } else {
         if !out.ends_with(' ') {
@@ -836,6 +882,23 @@ fn plan_content(pages: &[PageInput<'_>]) -> Vec<SpeechUnit> {
                 continue;
             }
 
+            // Run-in numbered subsubsection heading on the same line as the opening
+            // sentence (e.g. `2.1.1 GPU Foundations. GPUs have become...`).
+            if let Some((head, body)) = split_run_in_numbered_heading(text) {
+                let span = block_span(b);
+                kept.push(KeptBlock {
+                    kind: UnitKind::Heading,
+                    text: head.to_string(),
+                    span: span.clone(),
+                });
+                kept.push(KeptBlock {
+                    kind: UnitKind::Paragraph,
+                    text: body.to_string(),
+                    span,
+                });
+                continue;
+            }
+
             kept.push(KeptBlock {
                 kind: UnitKind::Paragraph,
                 text: b.text.clone(),
@@ -1071,7 +1134,10 @@ fn assemble_units(blocks: Vec<KeptBlock>) -> Vec<SpeechUnit> {
 
     let mut units = Vec::new();
     for blk in merged {
-        let cleaned = normalize_speech_text(&blk.text, true);
+        let mut cleaned = normalize_speech_text(&blk.text, true);
+        if blk.kind == UnitKind::Heading {
+            cleaned = strip_leading_section_number(&cleaned).to_string();
+        }
         if !has_speakable_content(&cleaned) {
             continue;
         }
@@ -1483,6 +1549,125 @@ fn is_references_heading(text: &str) -> bool {
     matches!(stripped, "references" | "bibliography" | "works cited")
 }
 
+/// Parses a leading section/subsection/subsubsection number (`1`, `2.1`, `2.1.1`,
+/// `7.5.2`, `A.1`, `IV.`) and returns `(is_hierarchical, rest_of_heading)`.
+fn parse_section_number_prefix(text: &str) -> Option<(bool, &str)> {
+    let t = text.trim();
+    let mut parts = t.splitn(2, char::is_whitespace);
+    let num = parts.next()?;
+    let rest = parts.next()?.trim_start();
+    if rest.is_empty() || num.ends_with([')', ',', ':', ';', '%']) {
+        return None;
+    }
+    let had_dot = num.ends_with('.');
+    let core = num.strip_suffix('.').unwrap_or(num);
+    if core.is_empty() || core.len() > 9 {
+        return None;
+    }
+    let is_hierarchical = if core.contains('.') {
+        let segs: Vec<&str> = core.split('.').collect();
+        if segs.len() < 2 || segs.len() > 4 {
+            return None;
+        }
+        let first_ok = (segs[0].len() == 1 && segs[0].chars().all(|c| c.is_ascii_uppercase()))
+            || (!segs[0].is_empty()
+                && segs[0].len() <= 2
+                && segs[0].chars().all(|c| c.is_ascii_digit()));
+        let rest_ok = segs[1..].iter().all(|s| !s.is_empty() && s.len() <= 2 && s.chars().all(|c| c.is_ascii_digit()));
+        if !(first_ok && rest_ok) {
+            return None;
+        }
+        true
+    } else if core.chars().all(|c| c.is_ascii_digit()) {
+        let val: u32 = core.parse().ok()?;
+        if !(1..=39).contains(&val) {
+            return None;
+        }
+        false
+    } else if core.len() <= 5 && core.chars().all(|c| matches!(c, 'I' | 'V' | 'X')) {
+        // Avoid matching the English pronoun `I` unless followed by a dot (`I. Introduction`).
+        if core == "I" && !had_dot {
+            return None;
+        }
+        false
+    } else {
+        return None;
+    };
+
+    // Heading title must begin with an uppercase letter (not a lowercase word or math operator).
+    let first_ch = rest.chars().next()?;
+    if !first_ch.is_uppercase() {
+        return None;
+    }
+    Some((is_hierarchical, rest))
+}
+
+/// Strips the leading section/subsection number from a spoken heading so Read Aloud
+/// reads "Background and Motivation" instead of "2 Background and Motivation" or
+/// "2.1.1 GPU Foundations".
+fn strip_leading_section_number(heading: &str) -> &str {
+    match parse_section_number_prefix(heading) {
+        Some((_, rest)) => rest,
+        None => heading.trim(),
+    }
+}
+
+/// True when a single visual line looks like a standalone numbered section,
+/// subsection, or subsubsection heading (`1 Introduction`, `2.1 Preliminaries`,
+/// `2.1.1 GPU Foundations.`).
+fn looks_like_numbered_heading_line(line: &str) -> bool {
+    let t = line.trim();
+    if looks_like_code_line(t) || looks_like_display_equation(t) {
+        return false;
+    }
+    let Some((is_hier, rest)) = parse_section_number_prefix(t) else {
+        return false;
+    };
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    if words.is_empty() || words.len() > 11 {
+        return false;
+    }
+    // Reject obvious metric/measurement fragments (`2.5 GFLOPS`, `16 KB`).
+    if words.len() == 1 && matches!(words[0].trim_end_matches('.'), "GFLOPS" | "FLOPS" | "GB" | "MB" | "KB" | "TB" | "ms" | "ns" | "MHz" | "GHz" | "SM" | "SMs" | "K" | "M" | "B") {
+        return false;
+    }
+    // Standalone headings never contain an internal sentence break (`. ` followed by
+    // another sentence); run-in headings are handled separately by `split_run_in_numbered_heading`.
+    let without_trailing_dot = rest.strip_suffix('.').unwrap_or(rest);
+    if without_trailing_dot.contains(". ") {
+        return false;
+    }
+    // For simple integer prefixes (`1 Introduction`), don't match ordinary sentences
+    // ending with a period (`2 GPUs are used in our evaluation.`) unless hierarchical (`2.1.1 GPU Foundations.`).
+    if !is_hier && ends_sentence(t) {
+        return false;
+    }
+    true
+}
+
+/// Splits a run-in numbered heading like `2.1.1 GPU Foundations. GPUs have become...`
+/// into `("2.1.1 GPU Foundations.", "GPUs have become...")`.
+fn split_run_in_numbered_heading(text: &str) -> Option<(&str, &str)> {
+    let t = text.trim();
+    let (is_hier, rest) = parse_section_number_prefix(t)?;
+    if !is_hier {
+        return None;
+    }
+    let dot_pos = rest.find(". ")?;
+    let title = &rest[..dot_pos];
+    let body = rest[dot_pos + 2..].trim_start();
+    let title_words = title.split_whitespace().count();
+    if title_words == 0 || title_words > 9 || body.is_empty() {
+        return None;
+    }
+    if !body.chars().next().is_some_and(|c| c.is_uppercase()) {
+        return None;
+    }
+    let prefix_len = t.len() - rest.len();
+    let head = &t[..prefix_len + dot_pos + 1];
+    Some((head, body))
+}
+
 fn is_section_heading(b: &PageBlock, body_h: f32, body_lefts: &[f32]) -> bool {
     let t = b.text.trim();
     if b.lines.len() > 2 || b.word_count() > 14 || b.median_h < body_h * 0.94 || b.caption.is_some() {
@@ -1491,19 +1676,11 @@ fn is_section_heading(b: &PageBlock, body_h: f32, body_lefts: &[f32]) -> bool {
     if looks_like_code_line(t) || looks_like_display_equation(t) {
         return false;
     }
-    // Numbered section heading: "1 Introduction", "2.1 Sparse Formats", "A.1 Proof"
-    let mut parts = t.splitn(2, ' ');
-    if let (Some(num), Some(rest)) = (parts.next(), parts.next()) {
-        let num_clean = num.trim_end_matches('.');
-        let is_num = !num_clean.is_empty()
-            && num_clean.len() <= 7
-            && num_clean.chars().all(|c| c.is_ascii_digit() || c == '.')
-            && num_clean.chars().any(|c| c.is_ascii_digit());
-        let is_roman = !num_clean.is_empty()
-            && num_clean.len() <= 5
-            && num_clean.chars().all(|c| matches!(c, 'I' | 'V' | 'X'));
-        let rest_ok = rest.trim().chars().next().is_some_and(|c| c.is_uppercase());
-        if (is_num || is_roman) && rest_ok && !ends_sentence(t) {
+    // Numbered section/subsection/subsubsection heading:
+    // "1 Introduction", "2.1 Preliminaries", "2.1.1 GPU Foundations.", "A.1 Proof", "IV. Evaluation"
+    if let Some((is_hier, rest)) = parse_section_number_prefix(t) {
+        let without_trailing_dot = rest.strip_suffix('.').unwrap_or(rest);
+        if !without_trailing_dot.contains(". ") && (is_hier || !ends_sentence(t)) {
             return true;
         }
     }
@@ -1782,13 +1959,18 @@ fn strip_bracket_citations(s: &str) -> String {
             && let Some(rel_end) = s[i + 1..].find(']')
         {
             let inner = &s[i + 1..i + 1 + rel_end];
-            // Array indexing like `B[i, k]` or `pos[p]` is immediately preceded by an
-            // identifier char; math literals like `A = [0, 1]` are preceded by `= `.
+            // Array indexing like `B[i, k]` or `pos[p]` or `A[0]` is immediately
+            // preceded by an identifier char; math literals like `A = [0, 1]` are
+            // preceded by `= `. Still strip citations authors forgot to space before
+            // (`procedure[54, 57]`, `A[45, 66]`, `method[1–4]`, `work[Kjo17]`).
             let prev_char = out.chars().next_back();
             let prev_trimmed = out.trim_end();
             let is_math_assign = prev_trimmed.ends_with('=') || prev_trimmed.ends_with("kernel");
             let glued_to_ident = prev_char.is_some_and(|c| c.is_alphanumeric() || c == '_');
-            if !glued_to_ident && !is_math_assign && is_bracket_citation_inner(inner) {
+            let allow_strip = !is_math_assign
+                && is_bracket_citation_inner(inner)
+                && (!glued_to_ident || is_glued_citation(prev_trimmed, inner));
+            if allow_strip {
                 let after = i + rel_end + 2;
                 // Avoid `Blelloch [4]-style` becoming `Blelloch -style`.
                 if s[after..].starts_with('-') && out.ends_with(' ') {
@@ -1805,9 +1987,39 @@ fn strip_bracket_citations(s: &str) -> String {
     out
 }
 
+fn is_glued_citation(prev_trimmed: &str, inner: &str) -> bool {
+    let t = inner.trim();
+    // Ranges (`1–4`, `1-4`), semicolons (`1; 2`), or BibTeX keys (`Kjo17`) are never array indices.
+    if t.contains('–') || t.contains('-') || t.contains(';') || t.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    let nums: Vec<u32> = t
+        .split(',')
+        .filter_map(|p| p.trim().parse::<u32>().ok())
+        .collect();
+    if nums.is_empty() {
+        return false;
+    }
+    // Multi-citation list with larger citation numbers (`procedure[54, 57]`, `A[45, 66]`),
+    // while preserving small literal 2D indexing like `A[0, 1]` or `M[1, 2]`.
+    if nums.len() >= 2 && nums.iter().any(|&n| n >= 4) {
+        return true;
+    }
+    // Single citation glued to a normal English prose word (`procedure[12]`, `work[3]`),
+    // while preserving short code/array names (`A[0]`, `K[1]`, `buf[16]`, `pos[0]`, `row_ptr[2]`).
+    let prev_word = prev_trimmed.split_whitespace().last().unwrap_or("");
+    let is_prose_word = prev_word.len() >= 5
+        && prev_word.chars().all(|c| c.is_ascii_alphabetic())
+        && !matches!(
+            prev_word.to_ascii_lowercase().as_str(),
+            "array" | "table" | "index" | "stack" | "queue" | "cache" | "block" | "slice" | "bytes" | "chars" | "lanes" | "nodes" | "edges" | "cells" | "tiles" | "words" | "items" | "value" | "values" | "buffer" | "vector" | "matrix" | "tensor" | "kernel" | "signal" | "stream" | "offset" | "bucket"
+        );
+    is_prose_word && nums.iter().all(|&n| n >= 1)
+}
+
 fn is_bracket_citation_inner(inner: &str) -> bool {
     let t = inner.trim();
-    if t.is_empty() || t.len() > 80 {
+    if t.is_empty() || t.len() > 512 {
         return false;
     }
     // Numeric list / range: `12`, `1, 2, 5`, `1–4`, `3; 7-9`
@@ -1863,7 +2075,7 @@ fn find_matching_paren(s: &str) -> Option<usize> {
 
 fn is_paren_citation_inner(inner: &str, preceding: &str) -> bool {
     let t = inner.trim();
-    if t.is_empty() || t.len() > 140 {
+    if t.is_empty() || t.len() > 400 {
         return false;
     }
     // Year-only citation right after an author name or `et al.`: `Blelloch (1990)`, `Smith et al. (2024a)`.
@@ -2144,7 +2356,7 @@ mod tests {
 
         assert!(joined.contains("Fast Sparse Tensor Vectorization"), "missing title: {joined}");
         assert!(joined.contains("Sparse tensor algebra is widely used in scientific computation."), "de-hyphenation/citation failed: {joined}");
-        assert!(joined.contains("1 Introduction"), "missing heading: {joined}");
+        assert!(joined.contains("Introduction") && !joined.contains("1 Introduction"), "section number should be stripped from heading: {joined}");
         assert!(joined.contains("e.g. sparse matrices and graphs."), "BibTeX citation strip failed: {joined}");
 
         assert!(!joined.contains("ASPLOS 2026"), "header leaked: {joined}");
@@ -2178,6 +2390,12 @@ mod tests {
         assert_eq!(
             normalize_speech_text(dash_and_misc, true),
             "Needleman-Wunsch runs Blelloch-style alignment in 15 to 20 cycles (2, 4)"
+        );
+
+        let lengthy_and_glued = "Workloads such as SpGEMM [2, 11, 14, 19, 20, 23, 31, 32, 37, 40, 44, 48, 50, 51, 53, 56, 58, 61, 63–65, 71, 73, 74] follow the setup procedure[54, 57] on A[45, 66] while keeping A[0, 1] and buf[16].";
+        assert_eq!(
+            normalize_speech_text(lengthy_and_glued, true),
+            "Workloads such as SpGEMM follow the setup procedure on A while keeping A[0, 1] and buf[16]."
         );
 
         // Prose mentioning inline IR identifiers must NOT be misclassified as a code listing.
@@ -2226,6 +2444,48 @@ mod tests {
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].text, "This sentence starts on the first page and continues smoothly onto the second page.");
         assert_eq!(units[0].spans.len(), 2);
+    }
+
+    #[test]
+    fn strips_section_numbers_and_splits_subsection_headings() {
+        assert_eq!(strip_leading_section_number("1 Introduction"), "Introduction");
+        assert_eq!(strip_leading_section_number("2 Background and Motivation"), "Background and Motivation");
+        assert_eq!(strip_leading_section_number("2.1 Preliminaries"), "Preliminaries");
+        assert_eq!(strip_leading_section_number("2.1.1 GPU Foundations."), "GPU Foundations.");
+        assert_eq!(strip_leading_section_number("7.5.2 Offline Pre-Processing"), "Offline Pre-Processing");
+        assert_eq!(strip_leading_section_number("A.1 Additional Proofs"), "Additional Proofs");
+        assert_eq!(strip_leading_section_number("IV. Evaluation"), "Evaluation");
+        assert_eq!(strip_leading_section_number("Abstract"), "Abstract");
+        assert_eq!(strip_leading_section_number("3D Reconstruction"), "3D Reconstruction");
+        assert_eq!(strip_leading_section_number("I think so"), "I think so");
+        assert_eq!(strip_leading_section_number("2026 Roadmap"), "2026 Roadmap");
+
+        let mut p1 = Vec::new();
+        add_line(&mut p1, "2 Background and Motivation", 50.0, 70.0, 12.0);
+        add_line(&mut p1, "2.1 Preliminaries", 50.0, 90.0, 10.5);
+        add_line(&mut p1, "2.1.1 GPU Foundations.", 50.0, 104.0, 10.0);
+        add_line(&mut p1, "GPUs have become the primary platform for sparse computing.", 50.0, 118.0, 10.0);
+        add_line(&mut p1, "2.2 Performance Issues", 50.0, 138.0, 10.0);
+        add_line(&mut p1, "Although prior works improved efficiency, bottlenecks remain.", 50.0, 152.0, 10.0);
+        add_line(&mut p1, "7.5.4 Sources of Speedup. To identify the sources of speedup,", 50.0, 172.0, 10.0);
+        add_line(&mut p1, "we profile our kernels on a modern GPU.", 50.0, 185.0, 10.0);
+
+        let pages = [PageInput { width: 612.0, height: 792.0, chars: &p1 }];
+        let units = plan_document(&pages, ReadMode::Content);
+        let summary: Vec<(UnitKind, &str)> = units.iter().map(|u| (u.kind, u.text.as_str())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (UnitKind::Heading, "Background and Motivation"),
+                (UnitKind::Heading, "Preliminaries"),
+                (UnitKind::Heading, "GPU Foundations."),
+                (UnitKind::Paragraph, "GPUs have become the primary platform for sparse computing."),
+                (UnitKind::Heading, "Performance Issues"),
+                (UnitKind::Paragraph, "Although prior works improved efficiency, bottlenecks remain."),
+                (UnitKind::Heading, "Sources of Speedup."),
+                (UnitKind::Paragraph, "To identify the sources of speedup, we profile our kernels on a modern GPU."),
+            ]
+        );
     }
 
     #[test]

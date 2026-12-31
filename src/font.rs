@@ -12,6 +12,20 @@ use crate::parser::{Lexer, Token};
 /// Upper bound on entries generated from one CMap range.
 const MAX_RANGE: u32 = 0x10000;
 
+/// Script hint inferred from CIDSystemInfo, BaseFont, or ToUnicode mappings,
+/// used to pick appropriate system fallback fonts when a font isn't embedded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) enum ScriptHint {
+    #[default]
+    Latin,
+    CjkSc,
+    CjkTc,
+    CjkJp,
+    CjkKr,
+    Arabic,
+    Hebrew,
+}
+
 /// The subset of a font needed to turn codes into text and advance widths.
 /// Some fields are only used by the renderer.
 #[cfg_attr(not(feature = "render"), allow(dead_code))]
@@ -29,6 +43,11 @@ pub(crate) struct Font {
     /// FontDescriptor flag 3: the font uses its own, non-Latin character set.
     pub symbolic: bool,
     pub composite: bool,
+    /// True for vertical writing mode (`WMode == 1`, e.g. `Identity-V`,
+    /// `UniJIS-UTF16-V`, or a CMap stream with `/WMode 1`).
+    pub vertical: bool,
+    /// Script hint for system font substitution.
+    pub script: ScriptHint,
     /// Code space ranges `(byte length, low, high)` for composite fonts.
     codespace: Vec<(u8, u32, u32)>,
     to_unicode: HashMap<u32, String>,
@@ -36,6 +55,12 @@ pub(crate) struct Font {
     encoding: Vec<Option<String>>,
     widths: HashMap<u32, f64>,
     default_width: f64,
+    /// Vertical metrics per CID from `/W2`: `(w1y, vx, vy)` in glyph units.
+    vertical_metrics: HashMap<u32, (f64, f64, f64)>,
+    /// Default vertical origin y (`DW2[0]`, default 880) and vertical advance
+    /// (`DW2[1]`, default -1000) in glyph units (ISO 32000 §9.7.4.3).
+    default_v_origin_y: f64,
+    default_v_advance: f64,
     /// Glyph space → text space (0.001, or FontMatrix[0] for Type3).
     width_scale: f64,
 }
@@ -67,11 +92,16 @@ impl Font {
             base_encoding: None,
             symbolic: flags & 4 != 0,
             composite,
+            vertical: false,
+            script: ScriptHint::Latin,
             codespace: Vec::new(),
             to_unicode: HashMap::default(),
             encoding: Vec::new(),
             widths: HashMap::default(),
             default_width: 0.0,
+            vertical_metrics: HashMap::default(),
+            default_v_origin_y: 880.0,
+            default_v_advance: -1000.0,
             width_scale: 0.001,
         };
 
@@ -81,21 +111,106 @@ impl Font {
             }
 
         if composite {
-            // An embedded encoding CMap defines the real code space.
-            if let Ok(Object::Stream(s)) = doc.get_resolved(dict, b"Encoding")
-                && let Ok(data) = doc.decode_stream(&s) {
-                    let mut cs = Vec::new();
-                    parse_cmap(&data, &mut HashMap::default(), &mut cs);
-                    if !cs.is_empty() {
-                        font.codespace = cs;
+            match doc.get_resolved(dict, b"Encoding") {
+                Ok(Object::Name(n)) => {
+                    if n.ends_with(b"-V") {
+                        font.vertical = true;
                     }
                 }
+                Ok(Object::Stream(s)) => {
+                    if s.dict.get(b"WMode").and_then(Object::as_i64) == Some(1) {
+                        font.vertical = true;
+                    }
+                    if let Ok(data) = doc.decode_stream(&s) {
+                        if !font.vertical && cmap_is_vertical(&data) {
+                            font.vertical = true;
+                        }
+                        let mut cs = Vec::new();
+                        parse_cmap(&data, &mut HashMap::default(), &mut cs);
+                        if !cs.is_empty() {
+                            font.codespace = cs;
+                        }
+                    }
+                }
+                _ => {}
+            }
             font.load_cid_widths(doc);
         } else {
             font.load_simple_encoding(doc, dict, subtype);
             font.load_simple_widths(doc, dict, subtype);
         }
+        font.script = font.detect_script(doc, dict);
         font
+    }
+
+    fn detect_script(&self, doc: &Document, dict: &Dictionary) -> ScriptHint {
+        if let Some(desc) = &self.descendant
+            && let Some(csi) = doc.get_dict(desc, b"CIDSystemInfo")
+            && let Ok(Object::String(ord)) = doc.get_resolved(&csi, b"Ordering")
+        {
+            match ord.as_slice() {
+                b"GB1" => return ScriptHint::CjkSc,
+                b"CNS1" => return ScriptHint::CjkTc,
+                b"Japan1" => return ScriptHint::CjkJp,
+                b"Korea1" => return ScriptHint::CjkKr,
+                _ => {}
+            }
+        }
+        if let Some(base) = dict.get(b"BaseFont").and_then(Object::as_name) {
+            let lower = String::from_utf8_lossy(base).to_ascii_lowercase();
+            let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+            if has(&["korea", "batang", "gulim", "dotum", "malgun", "gungsuh", "nanum", "myungjo", "cjkkr", "notosanskr", "notoserifkr"]) {
+                return ScriptHint::CjkKr;
+            }
+            if has(&["hiragino", "mincho", "gothic", "meiryo", "yugothic", "yumincho", "kozmin", "kozgop", "ipamin", "ipagoth", "cjkjp", "notosansjp", "notoserifjp"]) {
+                return ScriptHint::CjkJp;
+            }
+            if has(&["mingliu", "pmingliu", "dfkai", "jhenghei", "pingfangtc", "cjktc", "notosanstc", "notoseriftc"]) {
+                return ScriptHint::CjkTc;
+            }
+            if has(&["simsun", "simhei", "songti", "kaiti", "fangsong", "yahei", "heiti", "pingfangsc", "stsong", "stheiti", "stkaiti", "cjksc", "notosanssc", "notoserifsc", "wqy"]) {
+                return ScriptHint::CjkSc;
+            }
+            if has(&["arabic", "naskh", "amiri", "scheherazade", "geeza", "kufi", "nastaliq", "farsi", "urdu"]) {
+                return ScriptHint::Arabic;
+            }
+            if has(&["hebrew", "david", "miriam", "frankruehl", "hadasim", "nachlieli"]) {
+                return ScriptHint::Hebrew;
+            }
+        }
+        // Inspect ToUnicode characters when ordering/name is Identity or generic.
+        let (mut arabic, mut hebrew, mut hangul, mut kana, mut han) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for s in self.to_unicode.values().take(256) {
+            for c in s.chars() {
+                if crate::bidi::is_arabic_char(c) {
+                    arabic += 1;
+                } else if crate::bidi::is_hebrew_char(c) {
+                    hebrew += 1;
+                } else if crate::bidi::is_hangul_char(c) {
+                    hangul += 1;
+                } else if crate::bidi::is_kana_char(c) {
+                    kana += 1;
+                } else if crate::bidi::is_cjk_ideograph_or_kana(c) {
+                    han += 1;
+                }
+            }
+        }
+        if arabic > 0 && arabic >= hebrew && arabic >= han + hangul + kana {
+            return ScriptHint::Arabic;
+        }
+        if hebrew > 0 && hebrew >= han + hangul + kana {
+            return ScriptHint::Hebrew;
+        }
+        if hangul > 0 && hangul >= kana {
+            return ScriptHint::CjkKr;
+        }
+        if kana > 0 {
+            return ScriptHint::CjkJp;
+        }
+        if han > 0 || self.vertical {
+            return ScriptHint::CjkSc;
+        }
+        ScriptHint::Latin
     }
 
     fn load_simple_encoding(&mut self, doc: &Document, dict: &Dictionary, subtype: &[u8]) {
@@ -184,27 +299,70 @@ impl Font {
         };
         self.default_width = doc.get_resolved(&cid_font, b"DW").ok().and_then(|o| o.as_f64()).unwrap_or(1000.0);
         // /W [c [w1 w2 …]  cfirst clast w  …]
-        let Ok(Object::Array(w)) = doc.get_resolved(&cid_font, b"W") else { return };
-        let mut i = 0;
-        while i < w.len() {
-            let Some(start) = w[i].as_i64() else { break };
-            match w.get(i + 1) {
-                Some(Object::Array(list)) => {
-                    for (k, width) in list.iter().enumerate() {
-                        if let Some(width) = width.as_f64() {
-                            self.widths.insert((start + k as i64) as u32, width);
+        if let Ok(Object::Array(w)) = doc.get_resolved(&cid_font, b"W") {
+            let mut i = 0;
+            while i < w.len() {
+                let Some(start) = w[i].as_i64() else { break };
+                match w.get(i + 1) {
+                    Some(Object::Array(list)) => {
+                        for (k, width) in list.iter().enumerate() {
+                            if let Some(width) = width.as_f64() {
+                                self.widths.insert((start + k as i64) as u32, width);
+                            }
                         }
+                        i += 2;
                     }
-                    i += 2;
-                }
-                Some(end) => {
-                    let (Some(end), Some(width)) = (end.as_i64(), w.get(i + 2).and_then(Object::as_f64)) else { break };
-                    for c in start..=end.min(start + MAX_RANGE as i64) {
-                        self.widths.insert(c as u32, width);
+                    Some(end) => {
+                        let (Some(end), Some(width)) = (end.as_i64(), w.get(i + 2).and_then(Object::as_f64)) else { break };
+                        for c in start..=end.min(start + MAX_RANGE as i64) {
+                            self.widths.insert(c as u32, width);
+                        }
+                        i += 3;
                     }
-                    i += 3;
+                    None => break,
                 }
-                None => break,
+            }
+        }
+        // Vertical metrics: /DW2 [vy w1y] and /W2 [c [w1y vx vy …] | cfirst clast w1y vx vy]
+        if let Ok(Object::Array(dw2)) = doc.get_resolved(&cid_font, b"DW2")
+            && dw2.len() >= 2
+        {
+            if let Some(vy) = dw2[0].as_f64() {
+                self.default_v_origin_y = vy;
+            }
+            if let Some(w1y) = dw2[1].as_f64() {
+                self.default_v_advance = w1y;
+            }
+        }
+        if let Ok(Object::Array(w2)) = doc.get_resolved(&cid_font, b"W2") {
+            let mut i = 0;
+            while i < w2.len() {
+                let Some(start) = w2[i].as_i64() else { break };
+                match w2.get(i + 1) {
+                    Some(Object::Array(list)) => {
+                        for (k, chunk) in list.chunks_exact(3).enumerate() {
+                            if let (Some(w1y), Some(vx), Some(vy)) = (chunk[0].as_f64(), chunk[1].as_f64(), chunk[2].as_f64()) {
+                                self.vertical_metrics.insert((start + k as i64) as u32, (w1y, vx, vy));
+                            }
+                        }
+                        i += 2;
+                    }
+                    Some(end) => {
+                        let (Some(end), Some(w1y), Some(vx), Some(vy)) = (
+                            end.as_i64(),
+                            w2.get(i + 2).and_then(Object::as_f64),
+                            w2.get(i + 3).and_then(Object::as_f64),
+                            w2.get(i + 4).and_then(Object::as_f64),
+                        ) else {
+                            break;
+                        };
+                        for c in start..=end.min(start + MAX_RANGE as i64) {
+                            self.vertical_metrics.insert(c as u32, (w1y, vx, vy));
+                        }
+                        i += 5;
+                    }
+                    None => break,
+                }
             }
         }
     }
@@ -276,6 +434,31 @@ impl Font {
     pub(crate) fn width(&self, code: u32) -> f64 {
         self.widths.get(&code).copied().unwrap_or(self.default_width) * self.width_scale
     }
+
+    /// Vertical glyph metrics `(vx, vy, w1y)` in text space units (before
+    /// multiplying by font size), per ISO 32000 §9.7.4.3.
+    pub(crate) fn vertical_metrics(&self, code: u32) -> (f64, f64, f64) {
+        if let Some(&(w1y, vx, vy)) = self.vertical_metrics.get(&code) {
+            (vx * self.width_scale, vy * self.width_scale, w1y * self.width_scale)
+        } else {
+            (
+                self.width(code) * 0.5,
+                self.default_v_origin_y * self.width_scale,
+                self.default_v_advance * self.width_scale,
+            )
+        }
+    }
+}
+
+/// True if a CMap stream declares `/WMode 1` (vertical writing mode).
+fn cmap_is_vertical(data: &[u8]) -> bool {
+    let mut lex = Lexer::new(data, 0);
+    while let Some(tok) = lex.next_token() {
+        if matches!(tok, Token::Name(ref n) if n == b"WMode") {
+            return matches!(lex.next_token(), Some(Token::Integer(1)));
+        }
+    }
+    false
 }
 
 /// Parses the parts of a CMap we need: code space ranges and bfchar/bfrange

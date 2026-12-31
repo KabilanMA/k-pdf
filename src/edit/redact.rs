@@ -384,7 +384,14 @@ impl Redactor<'_> {
         let (w, h) = (int(b"Width")?.max(1) as usize, int(b"Height")?.max(1) as usize);
         let stencil = doc.get_resolved(dict, b"ImageMask").ok().and_then(|o| o.as_bool()).unwrap_or(false);
         let paint = if stencil { Paint::Stencil([0.0, 0.0, 0.0, 1.0]) } else { Paint::Colors };
-        let mut pixmap = decode(doc, stream, resources, paint, (w as f64, h as f64))?;
+        let mut pixmap = decode(
+            doc,
+            stream,
+            resources,
+            paint,
+            (w as f64, h as f64),
+            moxcms::RenderingIntent::RelativeColorimetric,
+        )?;
         let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
 
         // Each area in image pixels (the unit square, y up, scaled).

@@ -47,6 +47,14 @@ impl Query {
         let mut text: Vec<char> = Vec::new();
         let mut from: Vec<usize> = Vec::new();
         for (i, c) in chars.iter().enumerate() {
+            // Line breaks between adjacent CJK ideographs/kana don't introduce
+            // a word space, so wrapped phrases like "机器\n学习" match "机器学习".
+            if c.text == "\n"
+                && text.last().is_some_and(|&prev| crate::bidi::is_cjk_ideograph_or_kana(prev))
+                && next_non_ws_char(&chars[i + 1..]).is_some_and(crate::bidi::is_cjk_ideograph_or_kana)
+            {
+                continue;
+            }
             for ch in c.text.chars() {
                 let before = text.len();
                 push_normalized(&mut text, ch, self.match_case);
@@ -144,12 +152,37 @@ impl Query {
     }
 }
 
+/// First non-whitespace, non-control character in `chars`.
+fn next_non_ws_char(chars: &[TextChar]) -> Option<char> {
+    for tc in chars {
+        for c in tc.text.chars() {
+            if !c.is_whitespace() && !crate::bidi::is_bidi_control(c) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
 /// Lower case (unless `match_case`), every kind of space as one space, and
-/// typographic quotes, dashes and ligatures as their plain forms.
+/// typographic quotes, dashes, ligatures, fullwidth CJK ASCII, Arabic/Hebrew
+/// presentation forms, and RTL diacritics normalized to their plain forms.
 fn push_normalized(out: &mut Vec<char>, c: char, match_case: bool) {
-    if c.is_whitespace() || c == '\u{00AD}' {
-        // (A soft hyphen only shows at a line break.)
-        if c != '\u{00AD}' && out.last() != Some(&' ') {
+    if c == '\u{00AD}' || crate::bidi::is_bidi_control(c) || crate::bidi::is_rtl_diacritic(c) {
+        return;
+    }
+    if let Some(fw) = crate::bidi::normalize_fullwidth(c) {
+        push_normalized(out, fw, match_case);
+        return;
+    }
+    if let Some(repl) = crate::bidi::normalize_presentation_form(c) {
+        for ch in repl.chars() {
+            push_normalized(out, ch, match_case);
+        }
+        return;
+    }
+    if c.is_whitespace() {
+        if out.last() != Some(&' ') {
             out.push(' ');
         }
         return;
@@ -170,31 +203,66 @@ fn push_normalized(out: &mut Vec<char>, c: char, match_case: bool) {
     } else if match_case {
         out.push(c);
     } else {
-        out.extend(c.to_lowercase());
+        let folded = crate::bidi::fold_arabic_search(c);
+        out.extend(folded.to_lowercase());
     }
 }
 
 /// Whether a word can start or end at `i` in `text`.
 fn is_boundary(text: &[char], i: usize) -> bool {
-    let word = |c: &char| c.is_alphanumeric() || *c == '_';
-    i == 0 || i == text.len() || !(text.get(i - 1).is_some_and(word) && text.get(i).is_some_and(word))
+    if i == 0 || i == text.len() {
+        return true;
+    }
+    let (a, b) = (text[i - 1], text[i]);
+    if crate::bidi::is_cjk_ideograph_or_kana(a) || crate::bidi::is_cjk_ideograph_or_kana(b) {
+        return true;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    !(word(a) && word(b))
 }
 
-/// The characters' rectangles joined into one per line.
+/// The characters' rectangles joined into one per line (or one per vertical
+/// CJK column), handling LTR, RTL, and vertical text directions.
 fn line_rects(chars: &[TextChar]) -> Vec<[f32; 4]> {
-    let mut out: Vec<[f32; 4]> = Vec::new();
-    for r in chars.iter().filter_map(|c| c.rect) {
-        if let Some(last) = out.last_mut() {
-            let overlap = last[3].min(r[3]) - last[1].max(r[1]);
-            let height = (last[3] - last[1]).min(r[3] - r[1]).max(0.1);
-            if overlap > 0.5 * height && r[0] >= last[0] - height {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Dir {
+        Single,
+        Horizontal,
+        Vertical,
+    }
+    let mut out: Vec<([f32; 4], Dir)> = Vec::new();
+    let mut broke = false;
+    for c in chars {
+        let Some(r) = c.rect else {
+            if c.text == "\n" {
+                broke = true;
+            }
+            continue;
+        };
+        if !broke
+            && let Some((last, dir)) = out.last_mut()
+        {
+            let y_ov = last[3].min(r[3]) - last[1].max(r[1]);
+            let min_h = (last[3] - last[1]).min(r[3] - r[1]).max(0.1);
+            let h_gap = (r[0] - last[2]).max(last[0] - r[2]);
+            if *dir != Dir::Vertical && y_ov > 0.5 * min_h && h_gap <= 2.5 * min_h {
                 *last = [last[0].min(r[0]), last[1].min(r[1]), last[2].max(r[2]), last[3].max(r[3])];
+                *dir = Dir::Horizontal;
+                continue;
+            }
+            let x_ov = last[2].min(r[2]) - last[0].max(r[0]);
+            let min_w = (last[2] - last[0]).min(r[2] - r[0]).max(0.1);
+            let v_gap = (r[1] - last[3]).max(last[1] - r[3]);
+            if *dir != Dir::Horizontal && x_ov > 0.5 * min_w && v_gap <= 2.5 * min_w {
+                *last = [last[0].min(r[0]), last[1].min(r[1]), last[2].max(r[2]), last[3].max(r[3])];
+                *dir = Dir::Vertical;
                 continue;
             }
         }
-        out.push(r);
+        broke = false;
+        out.push((r, Dir::Single));
     }
-    out
+    out.into_iter().map(|(r, _)| r).collect()
 }
 
 #[cfg(test)]
@@ -253,5 +321,51 @@ mod tests {
         assert_eq!(Query::new("field", false, true).unwrap().find(&chars).len(), 1);
         assert_eq!(Query::new("\"it's\"", false, false).unwrap().find(&chars).len(), 1);
         assert!(Query::new("   ", false, false).is_none());
+    }
+
+    #[test]
+    fn finds_arabic_hebrew_and_cjk_text() {
+        // Vocalized Arabic with Alef variant and presentation forms:
+        // "السَّلَامُ عَلَيْكُمْ" + "أهلاً" + RTL logical rects (right-to-left).
+        let mut rtl_chars = Vec::new();
+        let mut x = 200.0f32;
+        for c in "السَّلَامُ أَهْلاً".chars() {
+            if c == ' ' {
+                rtl_chars.push(TextChar { text: " ".into(), rect: None });
+                x -= 6.0;
+            } else {
+                x -= 8.0;
+                rtl_chars.push(TextChar { text: c.to_string(), rect: Some([x, 10.0, x + 8.0, 22.0]) });
+            }
+        }
+        // Unvocalized query with plain Alef matches vocalized Arabic and merges into 1 highlight rect!
+        let found = Query::new("السلام اهلا", false, false).unwrap().find(&rtl_chars);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rects.len(), 1);
+
+        // Hebrew with niqqud matched by unpointed query.
+        let heb = page("שָׁלוֹם עוֹלָם");
+        assert_eq!(Query::new("שלום", false, true).unwrap().find(&heb).len(), 1);
+
+        // CJK phrase wrapped across a line break matches seamlessly, with 2 rects.
+        let cjk = page("机器\n学习 ＰＤＦ");
+        let m = Query::new("机器学习", false, true).unwrap().find(&cjk);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].rects.len(), 2);
+        // Fullwidth Latin matches plain ASCII.
+        assert_eq!(Query::new("pdf", false, true).unwrap().find(&cjk).len(), 1);
+
+        // Vertical CJK column merges into 1 vertical highlight rect.
+        let vert: Vec<TextChar> = "東京都"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| TextChar {
+                text: c.to_string(),
+                rect: Some([100.0, 10.0 + i as f32 * 12.0, 112.0, 22.0 + i as f32 * 12.0]),
+            })
+            .collect();
+        let vm = Query::new("東京", false, true).unwrap().find(&vert);
+        assert_eq!(vm.len(), 1);
+        assert_eq!(vm[0].rects, vec![[100.0, 10.0, 112.0, 34.0]]);
     }
 }

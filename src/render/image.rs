@@ -60,6 +60,7 @@ pub(crate) fn decode(
     resources: &Dictionary,
     paint: Paint,
     target: (f64, f64),
+    intent: moxcms::RenderingIntent,
 ) -> Option<Pixmap> {
     let dict = &stream.dict;
     let int = |k: &[u8]| doc.get_resolved(dict, k).ok().and_then(|o| o.as_i64());
@@ -85,13 +86,13 @@ pub(crate) fn decode(
     let mut own_alpha: Option<Samples> = None;
     // JPEG 2000 images ignore /Decode, except as stencil masks (§8.9.5.1).
     let mut ignore_decode = false;
-    let samples = match decoded.remaining_filter.as_deref() {
+    let mut samples = match decoded.remaining_filter.as_deref() {
         None => {
             let width = int(b"Width")?.max(1) as usize;
             let height = int(b"Height")?.max(1) as usize;
             let bpc = if is_mask { 1 } else { int(b"BitsPerComponent").unwrap_or(8).clamp(1, 16) as u32 };
             if !is_mask {
-                space = color_space(doc, dict, resources);
+                space = color_space(doc, dict, resources, intent);
             }
             let comps = if is_mask { 1 } else { space.as_ref().map_or(1, ColorSpace::components).max(1) };
             Samples { data: decoded.data, width, height, comps, bpc }
@@ -99,7 +100,12 @@ pub(crate) fn decode(
         Some(b"DCTDecode" | b"DCT") => {
             let s = decode_jpeg(encoded, target)?;
             if !is_mask {
-                space = color_space(doc, dict, resources).filter(|cs| cs.components() == s.comps);
+                space = color_space(doc, dict, resources, intent).filter(|cs| cs.components() == s.comps);
+                if space.is_none()
+                    && let Some(icc) = extract_jpeg_icc(encoded)
+                {
+                    space = ColorSpace::from_icc(&icc, s.comps, intent);
+                }
                 if space.is_none() {
                     space = Some(ColorSpace::from_components(s.comps));
                 }
@@ -108,9 +114,9 @@ pub(crate) fn decode(
         }
         Some(b"JPXDecode") => {
             ignore_decode = !is_mask;
-            let given = if is_mask { None } else { color_space(doc, dict, resources) };
+            let given = if is_mask { None } else { color_space(doc, dict, resources, intent) };
             let indexed = matches!(given, Some(ColorSpace::Indexed { .. }));
-            let jpx = decode_jpx(encoded, target, indexed)?;
+            let jpx = decode_jpx(encoded, target, indexed, intent)?;
             // With /SMaskInData the image's own alpha channel is its soft mask.
             let smask_in_data = int(b"SMaskInData").unwrap_or(0) != 0;
             own_alpha = jpx.alpha.filter(|_| smask_in_data && !is_mask);
@@ -204,7 +210,7 @@ pub(crate) fn decode(
     // Optional transparency.
     let alpha = match own_alpha {
         Some(a) => Some(resample_alpha(&a, ow, oh)),
-        None => soft_mask(doc, dict, resources, ow, oh).or_else(|| stencil_alpha(doc, dict, resources, ow, oh)),
+        None => soft_mask(doc, dict, resources, ow, oh, intent).or_else(|| stencil_alpha(doc, dict, resources, ow, oh, intent)),
     };
     let color_key: Option<Vec<i64>> = match doc.get_resolved(dict, b"Mask") {
         Ok(Object::Array(a)) => Some(a.iter().filter_map(Object::as_i64).collect()),
@@ -234,6 +240,54 @@ pub(crate) fn decode(
             *px = ColorU8::from_rgba(rgb[0], rgb[1], rgb[2], a).premultiply();
         }
         return Some(pixmap);
+    }
+
+    // Fast path for ICC-tagged 8-bit images (Gray, RGB, CMYK) with default
+    // [0, 1] decode ranges: weighted box-resample in source space, then
+    // batch-convert all pixels to sRGB through moxcms SIMD in one call.
+    if color_key.is_none()
+        && samples.bpc == 8
+        && let Some(icc) = space.icc_u8()
+        && icc.components() == comps
+        && ranges.iter().all(|&(lo, hi)| (lo - 0.0).abs() < 1e-9 && (hi - 1.0).abs() < 1e-9)
+    {
+        let row_bytes = samples.row_bytes();
+        let mut data = samples.data;
+        if data.len() < row_bytes * samples.height {
+            data.resize(row_bytes * samples.height, 0);
+        }
+        let wx = weights(samples.width, ow);
+        let wy = weights(samples.height, oh);
+        let mut resampled = vec![0u8; ow * oh * comps];
+        for (oy, ys) in wy.iter().enumerate() {
+            for (ox, xs) in wx.iter().enumerate() {
+                let (mut sum, mut n) = ([0u32; 4], 0u32);
+                for &(sy, fy) in ys {
+                    let row = &data[sy * row_bytes..(sy + 1) * row_bytes];
+                    for &(sx, fx) in xs {
+                        let f = fx * fy;
+                        let base = sx * comps;
+                        for c in 0..comps {
+                            sum[c] += row[base + c] as u32 * f;
+                        }
+                        n += f;
+                    }
+                }
+                let dst = (oy * ow + ox) * comps;
+                for c in 0..comps {
+                    resampled[dst + c] = ((sum[c] + n / 2) / n) as u8;
+                }
+            }
+        }
+        let mut srgb = vec![0u8; ow * oh * 3];
+        if icc.transform_u8(&resampled, &mut srgb) {
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let a = alpha.as_ref().map_or(255, |m| m[i]);
+                *px = ColorU8::from_rgba(srgb[3 * i], srgb[3 * i + 1], srgb[3 * i + 2], a).premultiply();
+            }
+            return Some(pixmap);
+        }
+        samples.data = data;
     }
 
     // Fast path for the usual photos and scans: 8-bit gray (through the
@@ -441,26 +495,26 @@ fn count_ones(row: &[u8], from: usize, to: usize) -> u32 {
     (row[first] & head).count_ones() + row[first + 1..last].iter().map(|b| b.count_ones()).sum::<u32>() + (row[last] & tail).count_ones()
 }
 
-fn color_space(doc: &Document, dict: &Dictionary, resources: &Dictionary) -> Option<ColorSpace> {
+fn color_space(doc: &Document, dict: &Dictionary, resources: &Dictionary, intent: moxcms::RenderingIntent) -> Option<ColorSpace> {
     let cs = dict.get(b"ColorSpace")?;
-    ColorSpace::parse(doc, cs, resources)
+    ColorSpace::parse_with_intent(doc, cs, resources, intent)
 }
 
 /// `/SMask`: a grayscale image giving per-pixel alpha.
-fn soft_mask(doc: &Document, dict: &Dictionary, resources: &Dictionary, w: usize, h: usize) -> Option<Vec<u8>> {
+fn soft_mask(doc: &Document, dict: &Dictionary, resources: &Dictionary, w: usize, h: usize, intent: moxcms::RenderingIntent) -> Option<Vec<u8>> {
     let Object::Stream(mask) = doc.get_resolved(dict, b"SMask").ok()? else { return None };
     let mut mask_dict = mask.dict.clone();
     mask_dict.set(b"ColorSpace".to_vec(), Object::Name(b"DeviceGray".to_vec()));
     mask_dict.remove(b"SMask");
     let mask = Stream { dict: mask_dict, raw: mask.raw };
-    let pm = decode(doc, &mask, resources, Paint::Colors, (w as f64, h as f64))?;
+    let pm = decode(doc, &mask, resources, Paint::Colors, (w as f64, h as f64), intent)?;
     Some(resample_red(&pm, w, h))
 }
 
 /// `/Mask` given as a stencil image: 1 bits are masked out.
-fn stencil_alpha(doc: &Document, dict: &Dictionary, resources: &Dictionary, w: usize, h: usize) -> Option<Vec<u8>> {
+fn stencil_alpha(doc: &Document, dict: &Dictionary, resources: &Dictionary, w: usize, h: usize, intent: moxcms::RenderingIntent) -> Option<Vec<u8>> {
     let Object::Stream(mask) = doc.get_resolved(dict, b"Mask").ok()? else { return None };
-    let pm = decode(doc, &mask, resources, Paint::Stencil([1.0, 1.0, 1.0, 1.0]), (w as f64, h as f64))?;
+    let pm = decode(doc, &mask, resources, Paint::Stencil([1.0, 1.0, 1.0, 1.0]), (w as f64, h as f64), intent)?;
     let (mw, mh) = (pm.width() as usize, pm.height() as usize);
     let px = pm.pixels();
     Some(
@@ -529,7 +583,7 @@ struct Jpx {
 /// pixels wide is decoded at about 1500 pixels, never at full size. With
 /// `indexed`, the samples are palette indices that the dictionary's
 /// /Indexed color space looks up, so the file's own palette is not applied.
-fn decode_jpx(data: &[u8], target: (f64, f64), indexed: bool) -> Option<Jpx> {
+fn decode_jpx(data: &[u8], target: (f64, f64), indexed: bool, intent: moxcms::RenderingIntent) -> Option<Jpx> {
     use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
     let settings = DecodeSettings {
         resolve_palette_indices: !indexed,
@@ -561,7 +615,7 @@ fn decode_jpx(data: &[u8], target: (f64, f64), indexed: bool) -> Option<Jpx> {
         return Some(Jpx { samples: Samples { data, width, height, comps: 1, bpc: 8 }, space: None, alpha: None });
     }
     let all = decoded.data_u8();
-    let space = Some(jpx_space(&color_space, color_n));
+    let space = Some(jpx_space(&color_space, color_n, intent));
     if !has_alpha {
         return Some(Jpx { samples: Samples { data: all, width, height, comps: n, bpc: 8 }, space, alpha: None });
     }
@@ -579,16 +633,72 @@ fn decode_jpx(data: &[u8], target: (f64, f64), indexed: bool) -> Option<Jpx> {
 }
 
 /// Our color space for the one a JPEG 2000 file declares.
-fn jpx_space(space: &hayro_jpeg2000::ColorSpace, n: usize) -> ColorSpace {
+fn jpx_space(space: &hayro_jpeg2000::ColorSpace, n: usize, intent: moxcms::RenderingIntent) -> ColorSpace {
     use hayro_jpeg2000::ColorSpace as Jcs;
     match space {
         Jcs::Gray => ColorSpace::Gray,
         Jcs::RGB => ColorSpace::Rgb,
         Jcs::CMYK => ColorSpace::Cmyk,
-        // ICC profiles aren't applied anywhere (see color.rs): use the
-        // device space with as many components.
-        Jcs::Icc { .. } | Jcs::Unknown { .. } => ColorSpace::from_components(n),
+        Jcs::Icc { profile, .. } => ColorSpace::from_icc(profile, n, intent).unwrap_or_else(|| ColorSpace::from_components(n)),
+        Jcs::Unknown { .. } => ColorSpace::from_components(n),
     }
+}
+
+/// Extracts an embedded ICC profile from JPEG APP2 (`ICC_PROFILE\0`) segments.
+fn extract_jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut chunks: Vec<(u8, &[u8])> = Vec::new();
+    let mut total = 0u8;
+    let mut i = 2;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            break;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        // Start of Scan / End of Image: headers finished.
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if len < 2 || i + len > data.len() {
+            break;
+        }
+        let payload = &data[i + 2..i + len];
+        if marker == 0xE2 && payload.len() > 14 && &payload[..12] == b"ICC_PROFILE\0" {
+            let seq = payload[12];
+            let count = payload[13];
+            if seq >= 1 && count >= seq {
+                total = count;
+                chunks.push((seq, &payload[14..]));
+            }
+        }
+        i += len;
+    }
+    if total == 0 || chunks.len() < total as usize {
+        return None;
+    }
+    chunks.sort_by_key(|&(seq, _)| seq);
+    let mut out = Vec::new();
+    for seq in 1..=total {
+        let (_, part) = chunks.iter().find(|&&(s, _)| s == seq)?;
+        out.extend_from_slice(part);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Decodes a JBIG2 image (JBIG2Decode, §7.4.7) into one bit per pixel, with

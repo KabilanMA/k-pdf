@@ -979,6 +979,100 @@ fn brotli_compression_is_marked_and_readable() {
     assert_eq!(entry.get(b"BaseVersion"), Some(&Object::Name(b"2.0".to_vec())));
 }
 
+#[cfg(feature = "compress")]
+#[test]
+fn shrinking_images_with_quality_reduces_size_and_preserves_masks_and_text() {
+    use k_pdf::compress::{CompressOptions, ImageQuality};
+
+    // Build an 800×800 realistic photographic-texture RGB image drawn in a 2×2 inch box
+    // (144×144 pt → 400 DPI effective) with an attached grayscale /SMask.
+    let w = 800usize;
+    let h = 800usize;
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut alpha = Vec::with_capacity(w * h);
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut next_noise = || -> i16 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed & 0x1F) as i16) - 16
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let base_r = (x * 220 / w + 20) as i16;
+            let base_g = (y * 220 / h + 20) as i16;
+            let base_b = (((x + y) * 180) / (w + h) + 30) as i16;
+            let r = (base_r + next_noise()).clamp(0, 255) as u8;
+            let g = (base_g + next_noise()).clamp(0, 255) as u8;
+            let b = (base_b + next_noise()).clamp(0, 255) as u8;
+            rgb.extend_from_slice(&[r, g, b]);
+            alpha.push(if x > 100 && x < 700 && y > 100 && y < 700 { 255 } else { 0 });
+        }
+    }
+    let content = b"BT /F1 12 Tf 72 720 Td (Photo caption stays crisp) Tj ET\nq 144 0 0 144 72 500 cm /Im1 Do Q";
+    let mut b = Builder::new("1.4");
+    b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        .obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>")
+        .obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>",
+        )
+        .stream(4, "", content)
+        .obj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        .stream(
+            6,
+            "/Type /XObject /Subtype /Image /Width 800 /Height 800 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 7 0 R",
+            &rgb,
+        )
+        .stream(
+            7,
+            "/Type /XObject /Subtype /Image /Width 800 /Height 800 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &alpha,
+        );
+    let doc = Document::from_bytes(b.finish("/Root 1 0 R")).unwrap();
+
+    let run = |images: ImageQuality| {
+        let mut out = Vec::new();
+        let opts = CompressOptions { images, ..CompressOptions::best() };
+        let rep = k_pdf::compress::compress(&doc, &opts, &mut out).unwrap();
+        (out, rep)
+    };
+
+    let (_lossless_bytes, lossless_rep) = run(ImageQuality::Lossless);
+    let (_high_bytes, high_rep) = run(ImageQuality::High);
+    let (med_bytes, med_rep) = run(ImageQuality::Medium);
+    let (low_bytes, low_rep) = run(ImageQuality::Low);
+
+    assert_eq!(lossless_rep.images_shrunk, 0);
+    assert_eq!(high_rep.images_shrunk, 1);
+    assert_eq!(med_rep.images_shrunk, 1);
+    assert_eq!(low_rep.images_shrunk, 1);
+    assert!(high_rep.size < lossless_rep.size, "high {} >= lossless {}", high_rep.size, lossless_rep.size);
+    assert!(med_rep.size < high_rep.size, "med {} >= high {}", med_rep.size, high_rep.size);
+    assert!(low_rep.size < med_rep.size, "low {} >= med {}", low_rep.size, med_rep.size);
+
+    // Medium (150 DPI on 2×2 inches) downsamples the 800×800 image to 300×300 JPEG,
+    // while leaving the /SMask stream untouched as lossless FlateDecode and keeping text intact.
+    let med_doc = Document::from_bytes(med_bytes).unwrap();
+    assert!(text_of(&med_doc).contains("Photo caption stays crisp"));
+    let page = &med_doc.pages().unwrap()[0];
+    let res = med_doc.get_dict(&page.dict, b"Resources").unwrap();
+    let xobjs = med_doc.get_dict(&res, b"XObject").unwrap();
+    let im_ref = xobjs.get(b"Im1").unwrap().as_reference().unwrap();
+    let Object::Stream(im_stream) = med_doc.get_object(im_ref).unwrap() else { panic!("expected image stream") };
+    assert_eq!(im_stream.dict.get(b"Width"), Some(&Object::Integer(300)));
+    assert_eq!(im_stream.dict.get(b"Height"), Some(&Object::Integer(300)));
+    assert_eq!(im_stream.dict.get(b"Filter"), Some(&Object::Name(b"DCTDecode".to_vec())));
+    let smask_ref = im_stream.dict.get(b"SMask").unwrap().as_reference().unwrap();
+    let Object::Stream(smask_stream) = med_doc.get_object(smask_ref).unwrap() else { panic!("expected smask stream") };
+    assert_eq!(smask_stream.dict.get(b"Filter"), Some(&Object::Name(b"FlateDecode".to_vec())));
+    assert_eq!(smask_stream.dict.get(b"Width"), Some(&Object::Integer(800)));
+
+    // Low (96 DPI on 2×2 inches) downsamples to 192×192 and remains readable.
+    let low_doc = Document::from_bytes(low_bytes).unwrap();
+    assert!(text_of(&low_doc).contains("Photo caption stays crisp"));
+}
+
 #[test]
 fn comments_are_added_changed_saved_and_deleted() {
     use k_pdf::edit::annotate::{self, CommentKind};
@@ -1081,4 +1175,90 @@ fn deleted_pages_take_their_form_fields() {
     let c = k_pdf::form_fields(&saved).unwrap().into_iter().find(|f| f.name == "C").unwrap();
     assert_eq!(c.widgets.len(), 1);
     assert!(!text.contains("secret"));
+}
+
+#[test]
+fn vertical_cjk_identity_v_extraction_reading_order_and_search() {
+    // ToUnicode mapping: 0001 -> 東 (6771), 0002 -> 京 (4EAC), 0003 -> 都 (90FD), 0004 -> 心 (5FC3).
+    let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+1 begincodespacerange <0000> <FFFF> endcodespacerange
+4 beginbfchar
+<0001> <6771>
+<0002> <4EAC>
+<0003> <90FD>
+<0004> <5FC3>
+endbfchar
+endcmap end end";
+    // Draw left column (都心 at x=160) BEFORE right column (東京 at x=200) in the stream.
+    // Vertical CJK reading order must still read right column first, then left column.
+    let content = b"BT /F1 12 Tf 1 0 0 1 160 200 Tm <00030004> Tj 1 0 0 1 200 200 Tm <00010002> Tj ET";
+    let mut b = Builder::new("1.4");
+    b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        .obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>")
+        .obj(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>")
+        .stream(4, "", content)
+        .obj(5, "<< /Type /Font /Subtype /Type0 /BaseFont /NotoSansCJKjp /Encoding /Identity-V /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>")
+        .obj(6, "<< /Type /Font /Subtype /CIDFontType2 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 0 >> /DW 1000 /DW2 [880 -1000] >>")
+        .stream(7, "", cmap);
+    let doc = Document::from_bytes(b.finish("/Root 1 0 R")).unwrap();
+    let page = &doc.pages().unwrap()[0];
+    let raw = TextExtractor::new(&doc).extract_chars(page).unwrap();
+    let ordered = k_pdf::reading_order(&raw);
+    assert_eq!(k_pdf::chars_to_string(&ordered), "東京\n都心");
+
+    // Verify glyphs advance downward in display coordinates (top of 京 > top of 東).
+    let r0 = ordered[0].rect.unwrap();
+    let r1 = ordered[1].rect.unwrap();
+    assert!(r1[1] > r0[1] + 5.0, "expected downward vertical advance: {r0:?} -> {r1:?}");
+
+    // Search merges vertical column match into 1 rect, and matches across column line break.
+    let m1 = k_pdf::search::Query::new("東京", false, true).unwrap().find(&ordered);
+    assert_eq!(m1.len(), 1);
+    assert_eq!(m1[0].rects.len(), 1);
+    let m2 = k_pdf::search::Query::new("東京都心", false, true).unwrap().find(&ordered);
+    assert_eq!(m2.len(), 1);
+    assert_eq!(m2[0].rects.len(), 2);
+}
+
+#[test]
+fn rtl_arabic_presentation_forms_reordering_and_search() {
+    // Visual LTR stream containing Arabic Presentation Forms-B for "سلام" + "2026" + Lam-Alef "لا".
+    // Visual left-to-right: 0001=لا (FEFB), 0002=space, 0003=2, 0004=0, 0005=2, 0006=6, 0007=space,
+    // 0008=م (FEE1), 0009=ا (FE8E), 000A=ل (FEDE), 000B=س (FEB3).
+    // In logical RTL order: "سلام 2026 لا".
+    let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+1 begincodespacerange <0000> <FFFF> endcodespacerange
+11 beginbfchar
+<0001> <FEFB>
+<0002> <0020>
+<0003> <0032>
+<0004> <0030>
+<0005> <0032>
+<0006> <0036>
+<0007> <0020>
+<0008> <FEE1>
+<0009> <FE8E>
+<000A> <FEDE>
+<000B> <FEB3>
+endbfchar
+endcmap end end";
+    let content = b"BT /F1 12 Tf 40 200 Td <000100020003000400050006000700080009000A000B> Tj ET";
+    let mut b = Builder::new("1.4");
+    b.obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        .obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>")
+        .obj(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>")
+        .stream(4, "", content)
+        .obj(5, "<< /Type /Font /Subtype /Type0 /BaseFont /NotoNaskhArabic /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>")
+        .obj(6, "<< /Type /Font /Subtype /CIDFontType2 /DW 600 >>")
+        .stream(7, "", cmap);
+    let doc = Document::from_bytes(b.finish("/Root 1 0 R")).unwrap();
+    let page = &doc.pages().unwrap()[0];
+    let raw = TextExtractor::new(&doc).extract_chars(page).unwrap();
+    let ordered = k_pdf::reading_order(&raw);
+    assert_eq!(k_pdf::chars_to_string(&ordered), "سلام 2026 لا");
+
+    // Search finds canonical Arabic word + digits in logical order and produces 1 merged highlight bar.
+    let m = k_pdf::search::Query::new("سلام 2026", false, false).unwrap().find(&ordered);
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].rects.len(), 1);
 }

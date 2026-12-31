@@ -16,7 +16,7 @@
 //! invisible text (e.g. OCR layers) are not editable.
 
 pub mod annotate;
-mod content;
+pub(crate) mod content;
 pub mod fields;
 pub mod fonts;
 mod picture;

@@ -244,10 +244,10 @@ impl<'d> Renderer<'d> {
                         };
                         let stroke = matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
                         if let Some(rule) = fill {
-                            self.fill_path(canvas, &gs, p, rule, base, depth);
+                            self.fill_path(canvas, &gs, p, rule, resources, base, depth);
                         }
                         if stroke {
-                            self.stroke_path(canvas, &gs, p, base, depth);
+                            self.stroke_path(canvas, &gs, p, resources, base, depth);
                         }
                     }
                     if let Some(rule) = pending_clip.take() {
@@ -259,9 +259,14 @@ impl<'d> Renderer<'d> {
                 b"W*" => pending_clip = Some(FillRule::EvenOdd),
 
                 // --- color ---
+                b"ri" => {
+                    if let Some(name) = operands.first().and_then(Object::as_name) {
+                        gs.intent = color::parse_rendering_intent(name);
+                    }
+                }
                 b"CS" | b"cs" => {
                     if let Some(obj) = operands.first()
-                        && let Some(cs) = ColorSpace::parse(doc, obj, resources)
+                        && let Some(cs) = ColorSpace::parse_with_intent(doc, obj, resources, gs.intent)
                     {
                         let ink = if op == b"CS" { &mut gs.stroke } else { &mut gs.fill };
                         ink.set_space(cs);
@@ -276,11 +281,16 @@ impl<'d> Renderer<'d> {
                     ink.set_components(comps);
                 }
                 b"G" | b"g" | b"RG" | b"rg" | b"K" | b"k" => {
-                    let cs = match op {
+                    let name: &[u8] = match op {
+                        b"G" | b"g" => b"DeviceGray",
+                        b"RG" | b"rg" => b"DeviceRGB",
+                        _ => b"DeviceCMYK",
+                    };
+                    let cs = ColorSpace::parse_with_intent(doc, &Object::Name(name.to_vec()), resources, gs.intent).unwrap_or(match op {
                         b"G" | b"g" => ColorSpace::Gray,
                         b"RG" | b"rg" => ColorSpace::Rgb,
                         _ => ColorSpace::Cmyk,
-                    };
+                    });
                     let comps: Vec<f64> = operands.iter().filter_map(Object::as_f64).collect();
                     let ink = if op[0].is_ascii_uppercase() { &mut gs.stroke } else { &mut gs.fill };
                     ink.set_space(cs);
@@ -358,14 +368,21 @@ impl<'d> Renderer<'d> {
                         (_, Some(s @ Object::String(_))) => vec![s.clone()],
                         _ => Vec::new(),
                     };
+                    let vertical = gs.font.as_ref().is_some_and(|f| f.info.vertical);
                     for item in items {
                         match item {
                             Object::String(s) => {
                                 self.show_text(canvas, &gs, &s, &mut tm, resources, text_clip.as_mut(), invisible, depth)
                             }
                             other => {
-                                let tx = -other.as_f64().unwrap_or(0.0) / 1000.0 * gs.font_size * gs.h_scale;
-                                tm = mul(&translate(tx, 0.0), &tm);
+                                let adj = other.as_f64().unwrap_or(0.0);
+                                if vertical {
+                                    let ty = -adj / 1000.0 * gs.font_size;
+                                    tm = mul(&translate(0.0, ty), &tm);
+                                } else {
+                                    let tx = -adj / 1000.0 * gs.font_size * gs.h_scale;
+                                    tm = mul(&translate(tx, 0.0), &tm);
+                                }
                             }
                         }
                     }
@@ -400,10 +417,20 @@ impl<'d> Renderer<'d> {
     // Painting
     // ------------------------------------------------------------------
 
-    fn fill_path(&mut self, canvas: &mut Pixmap, gs: &GState, path: &Path, rule: FillRule, base: Matrix, depth: usize) {
-        let Some(fill) = self.ink_fill(&gs.fill, base, depth) else { return };
+    #[allow(clippy::too_many_arguments)]
+    fn fill_path(&mut self, canvas: &mut Pixmap, gs: &GState, path: &Path, rule: FillRule, resources: &Dictionary, base: Matrix, depth: usize) {
         let Some((path, ts)) = safe_path(path, to_ts(&gs.ctm), canvas) else { return };
         let path = path.as_ref();
+        let mut target_bounds = gs.clip_bounds.unwrap_or([0.0, 0.0, canvas.width() as f32, canvas.height() as f32]);
+        if let Some(r) = device_rect(path, ts) {
+            target_bounds = [
+                target_bounds[0].max((r.left() - 1.0).floor().max(0.0)),
+                target_bounds[1].max((r.top() - 1.0).floor().max(0.0)),
+                target_bounds[2].min((r.right() + 1.0).ceil().min(canvas.width() as f32)),
+                target_bounds[3].min((r.bottom() + 1.0).ceil().min(canvas.height() as f32)),
+            ];
+        }
+        let Some(fill) = self.ink_fill(&gs.fill, resources, base, target_bounds, gs.intent, depth) else { return };
         let clip = gs.mask.as_deref();
         match fill {
             Fill::Solid(color) => {
@@ -427,6 +454,12 @@ impl<'d> Renderer<'d> {
                 let paint = Paint { shader, anti_alias: true, blend_mode: gs.blend, ..Paint::default() };
                 canvas.fill_path(&dev, &paint, rule, Transform::identity(), clip);
             }
+            Fill::Raster(pm, x, y) => {
+                let Some(dev) = path.clone().transform(ts) else { return };
+                let shader = Pattern::new(pm.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, gs.fill.alpha, Transform::from_translate(x, y));
+                let paint = Paint { shader, anti_alias: true, blend_mode: gs.blend, ..Paint::default() };
+                canvas.fill_path(&dev, &paint, rule, Transform::identity(), clip);
+            }
             Fill::Tile(cell, t) => {
                 let Some(dev) = path.clone().transform(ts) else { return };
                 let shader = Pattern::new(cell.as_ref(), SpreadMode::Repeat, FilterQuality::Bilinear, gs.fill.alpha, t);
@@ -436,8 +469,9 @@ impl<'d> Renderer<'d> {
         }
     }
 
-    fn stroke_path(&mut self, canvas: &mut Pixmap, gs: &GState, path: &Path, base: Matrix, depth: usize) {
-        let Some(fill) = self.ink_fill(&gs.stroke, base, depth) else { return };
+    fn stroke_path(&mut self, canvas: &mut Pixmap, gs: &GState, path: &Path, resources: &Dictionary, base: Matrix, depth: usize) {
+        let bounds = gs.clip_bounds.unwrap_or([0.0, 0.0, canvas.width() as f32, canvas.height() as f32]);
+        let Some(fill) = self.ink_fill(&gs.stroke, resources, base, bounds, gs.intent, depth) else { return };
         let ts = to_ts(&gs.ctm);
         // Keep very thin lines at least 0.3 device pixels wide so they
         // stay visible when zoomed out (width 0 means a 1px hairline).
@@ -470,14 +504,22 @@ impl<'d> Renderer<'d> {
                     let mut gs2 = gs.clone();
                     gs2.fill = gs.stroke.clone();
                     let _ = other;
-                    self.fill_path(canvas, &gs2, &outline, FillRule::Winding, base, depth);
+                    self.fill_path(canvas, &gs2, &outline, FillRule::Winding, resources, base, depth);
                 }
             }
         }
     }
 
     /// How an ink paints: solid color, gradient or tiled pattern.
-    fn ink_fill(&mut self, ink: &Ink, base: Matrix, depth: usize) -> Option<Fill> {
+    fn ink_fill(
+        &mut self,
+        ink: &Ink,
+        resources: &Dictionary,
+        base: Matrix,
+        clip_bounds: [f32; 4],
+        intent: moxcms::RenderingIntent,
+        depth: usize,
+    ) -> Option<Fill> {
         if !matches!(*ink.space, ColorSpace::Pattern(_)) {
             let [r, g, b] = ink.rgb?;
             return Some(Fill::Solid(Color::from_rgba(r, g, b, ink.alpha)?));
@@ -490,8 +532,10 @@ impl<'d> Renderer<'d> {
         match doc.get_resolved(dict, b"PatternType").ok()?.as_i64()? {
             2 => {
                 let shading = dict.get(b"Shading")?;
-                let shader = shading::shader(doc, shading, &Dictionary::new(), to_ts(&to_device))?;
-                Some(Fill::Shader(shader))
+                match shading::build(doc, shading, resources, to_device, clip_bounds, true, intent)? {
+                    shading::ShadingPaint::Shader(shader) => Some(Fill::Shader(shader)),
+                    shading::ShadingPaint::Pixmap { pixmap, x, y } => Some(Fill::Raster(pixmap, x, y)),
+                }
             }
             1 if depth < MAX_DEPTH => {
                 let stream = pattern.as_stream()?;
@@ -543,25 +587,35 @@ impl<'d> Renderer<'d> {
         let doc = self.doc;
         let Some(shadings) = doc.get_dict(resources, b"Shading") else { return };
         let Some(obj) = shadings.get(name) else { return };
-        let Some(shader) = shading::shader(doc, obj, resources, to_ts(&gs.ctm)) else { return };
+        let (cw, ch) = (canvas.width() as f32, canvas.height() as f32);
+        let [cl, ct, cr, cb] = gs.clip_bounds.unwrap_or([0.0, 0.0, cw, ch]);
+        let clip_rect = [
+            (cl - 1.0).floor().max(0.0),
+            (ct - 1.0).floor().max(0.0),
+            (cr + 1.0).ceil().min(cw),
+            (cb + 1.0).ceil().min(ch),
+        ];
         // Fill the shading's bbox, or everything inside the clip.
         let area = match shading::bbox(doc, obj) {
             Some([a, b, c, d]) => Rect::from_ltrb(a.min(c) as f32, b.min(d) as f32, a.max(c) as f32, b.max(d) as f32)
                 .map(PathBuilder::from_rect)
                 .and_then(|p| p.transform(to_ts(&gs.ctm))),
-            // Only the clipped area can change: fill just its bounds.
-            None => {
-                let (w, h) = (canvas.width() as f32, canvas.height() as f32);
-                let [l, t, r, b] = gs.clip_bounds.unwrap_or([0.0, 0.0, w, h]);
-                let (l, t) = ((l - 1.0).floor().max(0.0), (t - 1.0).floor().max(0.0));
-                let (r, b) = ((r + 1.0).ceil().min(w), (b + 1.0).ceil().min(h));
-                Rect::from_ltrb(l, t, r, b).map(PathBuilder::from_rect)
-            }
+            None => Rect::from_ltrb(clip_rect[0], clip_rect[1], clip_rect[2], clip_rect[3]).map(PathBuilder::from_rect),
         };
         let Some(area) = area else { return };
         let Some((area, ts)) = safe_path(&area, Transform::identity(), canvas) else { return };
-        let paint = Paint { shader, anti_alias: true, blend_mode: gs.blend, ..Paint::default() };
-        canvas.fill_path(&area, &paint, FillRule::Winding, ts, gs.mask.as_deref());
+        let Some(built) = shading::build(doc, obj, resources, gs.ctm, clip_rect, false, gs.intent) else { return };
+        match built {
+            shading::ShadingPaint::Shader(shader) => {
+                let paint = Paint { shader, anti_alias: true, blend_mode: gs.blend, ..Paint::default() };
+                canvas.fill_path(&area, &paint, FillRule::Winding, ts, gs.mask.as_deref());
+            }
+            shading::ShadingPaint::Pixmap { pixmap, x, y } => {
+                let shader = Pattern::new(pixmap.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, 1.0, Transform::from_translate(x, y));
+                let paint = Paint { shader, anti_alias: true, blend_mode: gs.blend, ..Paint::default() };
+                canvas.fill_path(&area, &paint, FillRule::Winding, ts, gs.mask.as_deref());
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -586,7 +640,13 @@ impl<'d> Renderer<'d> {
         let codes: Vec<(u32, usize)> = font.info.codes(bytes).collect();
 
         for (code, len) in codes {
-            let trm = mul(&mul(&size_m, tm), &gs.ctm);
+            let mut trm = mul(&mul(&size_m, tm), &gs.ctm);
+            let v_metrics = font.info.vertical.then(|| font.info.vertical_metrics(code));
+            if let Some((vx, vy, _)) = v_metrics {
+                // ISO 32000 §9.7.4.3: subtract vertical origin vector v = (vx, vy)
+                // from glyph origin before rendering horizontal outlines.
+                trm = mul(&translate(-vx, -vy), &trm);
+            }
             if !invisible {
                 if font.is_type3() {
                     if depth < MAX_DEPTH
@@ -603,11 +663,11 @@ impl<'d> Renderer<'d> {
                     }
                 } else if mode != 3
                     && mode != 7
-                    && let Some(path) = font.glyph(code)
+                    && let Some(path) = font.glyph(code, &mut self.system_fonts)
                 {
                     let ts = to_ts(&trm);
                     if matches!(mode, 0 | 2 | 4 | 6) {
-                        self.fill_glyph(canvas, gs, &path, ts);
+                        self.fill_glyph(canvas, gs, &path, ts, resources);
                     }
                     if matches!(mode, 1 | 2 | 5 | 6)
                         && let Some(dev) = (*path).clone().transform(ts)
@@ -615,25 +675,33 @@ impl<'d> Renderer<'d> {
                         let mut g = gs.clone();
                         g.ctm = IDENTITY;
                         g.line_width *= scale_of(&gs.ctm);
-                        self.stroke_path(canvas, &g, &dev, IDENTITY, depth);
+                        self.stroke_path(canvas, &g, &dev, resources, IDENTITY, depth);
                     }
                 }
                 if mode >= 4
-                    && let (Some(pb), Some(path)) = (clip.as_deref_mut(), font.glyph(code))
+                    && let (Some(pb), Some(path)) = (clip.as_deref_mut(), font.glyph(code, &mut self.system_fonts))
                     && let Some(dev) = (*path).clone().transform(to_ts(&trm))
                 {
                     pb.push_path(&dev);
                 }
             }
-            let mut tx = font.advance(code) * gs.font_size + gs.char_spacing;
-            if code == 32 && len == 1 {
-                tx += gs.word_spacing;
+            if let Some((_, _, w1y)) = v_metrics {
+                let mut ty = w1y * gs.font_size + gs.char_spacing;
+                if code == 32 && len == 1 {
+                    ty += gs.word_spacing;
+                }
+                *tm = mul(&translate(0.0, ty), tm);
+            } else {
+                let mut tx = font.advance(code) * gs.font_size + gs.char_spacing;
+                if code == 32 && len == 1 {
+                    tx += gs.word_spacing;
+                }
+                *tm = mul(&translate(tx * gs.h_scale, 0.0), tm);
             }
-            *tm = mul(&translate(tx * gs.h_scale, 0.0), tm);
         }
     }
 
-    fn fill_glyph(&mut self, canvas: &mut Pixmap, gs: &GState, path: &Path, ts: Transform) {
+    fn fill_glyph(&mut self, canvas: &mut Pixmap, gs: &GState, path: &Path, ts: Transform, resources: &Dictionary) {
         match &gs.fill.rgb {
             Some([r, g, b]) if !matches!(*gs.fill.space, ColorSpace::Pattern(_)) => {
                 if let Some(color) = Color::from_rgba(*r, *g, *b, gs.fill.alpha)
@@ -648,7 +716,7 @@ impl<'d> Renderer<'d> {
                     let mut g = gs.clone();
                     let base = g.ctm;
                     g.ctm = IDENTITY;
-                    self.fill_path(canvas, &g, &dev, FillRule::Winding, base, 0);
+                    self.fill_path(canvas, &g, &dev, FillRule::Winding, resources, base, 0);
                 }
             }
         }
@@ -741,7 +809,7 @@ impl<'d> Renderer<'d> {
             image::Paint::Colors
         };
         let ts = to_ts(&ctm);
-        match image::decode(doc, stream, resources, paint, target) {
+        match image::decode(doc, stream, resources, paint, target, gs.intent) {
             Some(img) => {
                 if let Some(r) = device_bounds(canvas, &ctm) {
                     self.images.push(r.map(|v| v as f32));
@@ -897,6 +965,11 @@ impl<'d> Renderer<'d> {
                         _ => None, // /None
                     };
                     gs.refresh_mask();
+                }
+                b"RI" => {
+                    if let Some(name) = value.as_name() {
+                        gs.intent = color::parse_rendering_intent(name);
+                    }
                 }
                 b"BM" => {
                     let name = match &value {
@@ -1061,6 +1134,7 @@ struct GState {
     /// clip × smask: what painting operations are masked with.
     mask: Option<Rc<Mask>>,
     blend: BlendMode,
+    intent: moxcms::RenderingIntent,
     font: Option<Rc<RenderFont>>,
     font_size: f64,
     char_spacing: f64,
@@ -1102,6 +1176,7 @@ impl GState {
             smask: None,
             mask: None,
             blend: BlendMode::SourceOver,
+            intent: moxcms::RenderingIntent::RelativeColorimetric,
             font: None,
             font_size: 0.0,
             char_spacing: 0.0,
@@ -1118,6 +1193,8 @@ enum Fill {
     Solid(Color),
     /// A gradient already positioned in device space.
     Shader(Shader<'static>),
+    /// A rasterized shading positioned at `(x, y)` in device pixels.
+    Raster(Pixmap, f32, f32),
     /// A pattern cell and the transform that tiles it over the page.
     Tile(Pixmap, Transform),
 }

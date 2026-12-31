@@ -21,7 +21,8 @@ use std::time::Duration;
 use eframe::egui::{self, Align2, CornerRadius, Margin, Pos2, Rect, RichText, Stroke};
 use k_pdf::read::{PageInput, ReadMode, SpeechUnit, UnitKind, plan_document, unit_for_char, unit_for_page, unit_for_point};
 use k_pdf::tts::{
-    self, SUPERTONIC_SPEAKERS, SynthesizedAudio, TtsEngine, TtsSettings, VoiceModelId, VoiceModelSpec,
+    self, CompatibilityStatus, HardwareReport, SynthesizedAudio, TtsEngine, TtsSettings, VoiceBackend,
+    VoiceModelId, VoiceModelSpec,
 };
 use k_pdf::{TextChar, TextExtractor};
 
@@ -79,6 +80,7 @@ struct SharedStatus {
 struct LoadedEngine {
     dir: PathBuf,
     id: VoiceModelId,
+    endpoint: String,
     engine: TtsEngine,
 }
 
@@ -119,6 +121,22 @@ struct Download {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct SetupState {
+    model: VoiceModelId,
+    target_dir: PathBuf,
+    step_index: usize,
+    step_count: usize,
+    stage: String,
+    detail: String,
+    done: Option<Result<PathBuf, String>>,
+}
+
+struct SetupJob {
+    state: Arc<Mutex<SetupState>>,
+    cancel: Arc<AtomicBool>,
+}
+
 pub struct ReadAloud {
     open: bool,
     tab_id: Option<u64>,
@@ -140,8 +158,13 @@ pub struct ReadAloud {
     voices_open: bool,
     selected_model: VoiceModelId,
     dir_input: String,
+    endpoint_input: String,
     download: Option<Download>,
+    setup_job: Option<SetupJob>,
     voices_msg: Option<(bool, String)>,
+    hardware: Option<HardwareReport>,
+    hw_scan: Option<mpsc::Receiver<HardwareReport>>,
+    probe_rx: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
 impl Default for ReadAloud {
@@ -153,6 +176,7 @@ impl Default for ReadAloud {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let endpoint_input = settings.endpoint_for(selected_model);
         ReadAloud {
             open: false,
             tab_id: None,
@@ -173,8 +197,13 @@ impl Default for ReadAloud {
             voices_open: false,
             selected_model,
             dir_input,
+            endpoint_input,
             download: None,
+            setup_job: None,
             voices_msg: None,
+            hardware: None,
+            hw_scan: None,
+            probe_rx: None,
         }
     }
 }
@@ -198,8 +227,34 @@ impl ReadAloud {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        self.endpoint_input = self.settings.endpoint_for(self.selected_model);
         self.voices_msg = None;
         self.voices_open = true;
+        if self.hardware.is_none() {
+            self.start_hardware_scan();
+        }
+    }
+
+    fn start_hardware_scan(&mut self) {
+        let probe_dir = self.effective_custom_dir().or_else(tts::user_voices_dir);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let report = HardwareReport::scan(probe_dir.as_deref());
+            let _ = tx.send(report);
+        });
+        self.hw_scan = Some(rx);
+    }
+
+    fn start_server_probe(&mut self, ctx: &egui::Context, url: String) {
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let res = tts::probe_server(&url);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        self.probe_rx = Some(rx);
+        self.voices_msg = Some((false, "Checking local TTS server…".into()));
     }
 
     pub fn set_custom_dir(&mut self, dir: PathBuf) {
@@ -277,6 +332,7 @@ impl ReadAloud {
     /// scroll request whenever playback advances to a new sentence.
     pub fn poll(&mut self, ctx: &egui::Context, active_tab_id: Option<u64>) -> Option<Action> {
         self.poll_download();
+        self.poll_setup();
 
         // Poll background text planning.
         if let Some(rx) = &self.planning
@@ -499,22 +555,38 @@ impl ReadAloud {
                                     }
                                 }
 
-                                // Speaker picker when Supertonic 2 is active
+                                // Speaker picker for any active multi-speaker model (Supertonic 2, Kokoro-82M, Orpheus 3B, CSM-1B)
                                 let active_voice = tts::find_active_voice_model(&self.settings);
-                                if active_voice.as_ref().is_some_and(|(_, id)| *id == VoiceModelId::Supertonic2) {
-                                    let prev_sp = self.settings.speaker.clone();
-                                    egui::ComboBox::from_id_salt("read-aloud-speaker")
-                                        .width(54.0)
-                                        .selected_text(&self.settings.speaker)
-                                        .show_ui(ui, |ui| {
-                                            for opt in SUPERTONIC_SPEAKERS {
-                                                ui.selectable_value(&mut self.settings.speaker, opt.id.to_string(), opt.label);
+                                if let Some((_, active_id)) = active_voice.as_ref() {
+                                    let speakers = active_id.speakers();
+                                    if !speakers.is_empty() {
+                                        let cur_sp = self.settings.effective_speaker_for(*active_id);
+                                        if self.settings.speaker != cur_sp {
+                                            self.settings.speaker = cur_sp.clone();
+                                        }
+                                        let prev_sp = self.settings.speaker.clone();
+                                        let short_label = speakers
+                                            .iter()
+                                            .find(|o| o.id == self.settings.speaker)
+                                            .map(|o| o.label.split(" — ").next().unwrap_or(o.id))
+                                            .unwrap_or(&self.settings.speaker);
+                                        egui::ComboBox::from_id_salt("read-aloud-speaker")
+                                            .width(74.0)
+                                            .selected_text(short_label)
+                                            .show_ui(ui, |ui| {
+                                                for opt in speakers {
+                                                    ui.selectable_value(
+                                                        &mut self.settings.speaker,
+                                                        opt.id.to_string(),
+                                                        opt.label,
+                                                    );
+                                                }
+                                            });
+                                        if self.settings.speaker != prev_sp {
+                                            let _ = self.settings.save();
+                                            if is_playing {
+                                                self.begin_speaking(ctx, self.current_idx);
                                             }
-                                        });
-                                    if self.settings.speaker != prev_sp {
-                                        let _ = self.settings.save();
-                                        if is_playing {
-                                            self.begin_speaking(ctx, self.current_idx);
                                         }
                                     }
                                 }
@@ -692,6 +764,102 @@ impl ReadAloud {
         self.download = Some(Download { progress, cancel });
     }
 
+    fn poll_setup(&mut self) {
+        let done = {
+            let Some(job) = self.setup_job.as_ref() else { return };
+            let guard = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.done.clone().map(|res| (guard.model, guard.target_dir.clone(), res))
+        };
+        let Some((model, _dir, result)) = done else { return };
+        self.setup_job = None;
+        match result {
+            Ok(rt_dir) => {
+                self.settings.model = model;
+                self.selected_model = model;
+                self.settings.speaker = self.settings.effective_speaker_for(model);
+                if let Err(e) = self.settings.save() {
+                    self.voices_msg = Some((true, format!("Set up, but could not save settings: {e}")));
+                } else {
+                    self.voices_msg = Some((
+                        false,
+                        format!(
+                            "{} is ready in {} and enabled. Press Play — k-pdf will start and stop it automatically.",
+                            model.spec().name,
+                            rt_dir.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => self.voices_msg = Some((true, e)),
+        }
+    }
+
+    fn start_managed_setup(&mut self, ctx: &egui::Context, id: VoiceModelId) {
+        if self.download.is_some() || self.setup_job.is_some() {
+            return;
+        }
+        let Some(target_dir) = self.effective_custom_dir().or_else(tts::user_voices_dir) else {
+            self.voices_msg = Some((true, "Could not determine a folder to install into. Set a voices folder first.".into()));
+            return;
+        };
+        if self.effective_custom_dir() != self.settings.custom_dir {
+            self.settings.custom_dir = self.effective_custom_dir();
+            let _ = self.settings.save();
+        }
+        let hw = self
+            .hardware
+            .clone()
+            .unwrap_or_else(|| HardwareReport::scan(Some(target_dir.as_path())));
+        let state = Arc::new(Mutex::new(SetupState {
+            model: id,
+            target_dir: target_dir.clone(),
+            step_index: 0,
+            step_count: 4,
+            stage: "Preparing isolated environment…".into(),
+            detail: String::new(),
+            done: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st_bg = state.clone();
+        let c_bg = cancel.clone();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let res = tts::setup_runtime(&target_dir, id, &hw, &c_bg, |p| {
+                let mut g = st_bg.lock().unwrap_or_else(|e| e.into_inner());
+                g.step_index = p.step_index;
+                g.step_count = p.step_count;
+                g.stage = p.stage;
+                g.detail = p.detail;
+                ctx_bg.request_repaint();
+            });
+            {
+                let mut g = st_bg.lock().unwrap_or_else(|e| e.into_inner());
+                g.done = Some(res);
+            }
+            ctx_bg.request_repaint();
+        });
+        self.voices_msg = None;
+        self.setup_job = Some(SetupJob { state, cancel });
+    }
+
+    fn delete_managed_runtime(&mut self, id: VoiceModelId) {
+        let Some(dir) = tts::find_managed_runtime(id, self.settings.custom_dir.as_deref()) else {
+            return;
+        };
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(SynthCmd::Unload);
+        }
+        match tts::remove_runtime(&dir, id) {
+            Ok(()) => {
+                self.voices_msg = Some((
+                    false,
+                    format!("Removed {} runtime from {}.", id.spec().name, dir.display()),
+                ));
+            }
+            Err(e) => self.voices_msg = Some((true, e)),
+        }
+    }
+
     fn delete_voice_files(&mut self, id: VoiceModelId) {
         let Some(dir) = tts::find_voice_model(id, self.settings.custom_dir.as_deref()) else {
             return;
@@ -717,6 +885,32 @@ impl ReadAloud {
         if !self.voices_open {
             return None;
         }
+        // Poll background hardware scan & server connectivity probe.
+        if let Some(rx) = &self.hw_scan {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.hardware = Some(report);
+                    self.hw_scan = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.hw_scan = None,
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(80)),
+            }
+        }
+        if let Some(rx) = &self.probe_rx {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.voices_msg = Some((false, msg));
+                    self.probe_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.voices_msg = Some((true, err));
+                    self.probe_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.probe_rx = None,
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(80)),
+            }
+        }
+
         let mut action = None;
         let mut close = false;
         let custom_dir = self.effective_custom_dir();
@@ -726,65 +920,118 @@ impl ReadAloud {
         let active_resolved = tts::find_active_voice_model(&self.settings);
 
         let modal = theme::modal("tts-voices").show(ctx, |ui| {
-            ui.set_width(540.0);
+            ui.set_width(600.0);
             let p = theme::palette(ui);
+            let amber = if ui.visuals().dark_mode {
+                egui::Color32::from_rgb(245, 190, 80)
+            } else {
+                egui::Color32::from_rgb(175, 105, 0)
+            };
+            let ok_green = if ui.visuals().dark_mode {
+                egui::Color32::from_rgb(110, 210, 130)
+            } else {
+                egui::Color32::from_rgb(25, 125, 55)
+            };
 
             ui.heading("Read Aloud neural voices");
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Expressive local neural voices that run offline on your CPU with natural cadence and intonation.")
+                RichText::new("Choose a built-in CPU neural voice (one-click offline download) or connect a GPU-class model running locally. Hardware is scanned automatically so you know what runs well on your machine.")
                     .color(p.weak)
-                    .size(13.0),
+                    .size(12.5),
             );
-            ui.add_space(12.0);
+            ui.add_space(10.0);
 
-            // --- Voices folder ---
-            ui.label(RichText::new("Voices folder").strong());
-            ui.add_space(4.0);
-            let busy = self.download.is_some();
-            ui.horizontal(|ui| {
-                let field_w = (ui.available_width() - if custom_dir.is_some() { 150.0 } else { 88.0 }).max(160.0);
-                let resp = ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut self.dir_input)
-                        .hint_text(&default_dir)
-                        .desired_width(field_w),
-                );
-                if resp.lost_focus() {
-                    self.apply_dir_input();
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Browse…")).clicked() {
-                    action = Some(Action::BrowseVoicesDir(custom_dir.clone().or_else(tts::user_voices_dir)));
-                }
-                if custom_dir.is_some()
-                    && ui
-                        .add_enabled(!busy, egui::Button::new("Reset"))
-                        .on_hover_text("Use the default voices folder")
-                        .clicked()
-                {
-                    self.dir_input.clear();
-                    self.apply_dir_input();
-                }
-            });
-            let location_note = match &custom_dir {
-                Some(d) if d.is_dir() => format!("Searching and downloading in {}", d.display()),
-                Some(d) => format!("Folder doesn't exist yet (will be created when downloading): {}", d.display()),
-                None => format!("Default location: {default_dir} (or K_PDF_TTS_MODELS)"),
-            };
-            ui.label(RichText::new(location_note).size(11.5).color(p.weak));
-            ui.add_space(12.0);
+            // --- Detected Hardware panel ---
+            egui::Frame::new()
+                .fill(p.hover)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Detected hardware").strong().size(12.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.hw_scan.is_some() {
+                                ui.spinner();
+                                ui.label(RichText::new("Scanning…").size(11.5).color(p.weak));
+                            } else if ui.small_button("Rescan").clicked() {
+                                self.start_hardware_scan();
+                            }
+                        });
+                    });
+                    if let Some(hw) = &self.hardware {
+                        ui.add_space(3.0);
+                        meta_row(
+                            ui,
+                            "CPU",
+                            &format!("{} threads · {} {} · {}", hw.cpu_cores, hw.arch, hw.simd, hw.cpu_name),
+                            None,
+                        );
+                        meta_row(ui, "Memory", &hw.ram_summary(), None);
+                        meta_row(
+                            ui,
+                            "GPU / VRAM",
+                            &hw.gpu_summary(),
+                            Some(if hw.gpus.is_empty() { p.weak } else { ok_green }),
+                        );
+                        let mut tools = Vec::new();
+                        if let Some(free_mb) = hw.free_disk_mb {
+                            tools.push(format!("{:.1} GB free disk", free_mb as f64 / 1024.0));
+                        }
+                        tools.push(if hw.has_espeak {
+                            "espeak-ng: installed".into()
+                        } else {
+                            "espeak-ng: not found (optional)".into()
+                        });
+                        if hw.has_python {
+                            tools.push("python3: found".into());
+                        }
+                        if hw.has_docker {
+                            tools.push("docker: found".into());
+                        }
+                        meta_row(ui, "Disk & tools", &tools.join(" · "), None);
+                    } else {
+                        ui.label(RichText::new("Probing CPU, RAM, GPU/VRAM, and disk space…").size(12.0).color(p.weak));
+                    }
+                });
+
+            ui.add_space(10.0);
 
             // --- Voice model dropdown ---
             ui.label(RichText::new("Voice model").strong());
             ui.add_space(4.0);
+            let busy = self.download.is_some() || self.setup_job.is_some();
             let spec = self.selected_model.spec();
-            let installed_for = |id: VoiceModelId| tts::find_voice_model(id, custom_dir.as_deref());
+            let installed_for = |id: VoiceModelId| {
+                if id.is_local_server() {
+                    tts::find_managed_runtime(id, custom_dir.as_deref())
+                } else {
+                    tts::find_voice_model(id, custom_dir.as_deref())
+                }
+            };
+            let hw_ref = self.hardware.as_ref();
             let label_for = |id: VoiceModelId| {
                 let s = id.spec();
-                if installed_for(id).is_some() {
-                    format!("{}  [Installed]", s.name)
-                } else {
-                    format!("{}  ({})", s.name, compress::size(s.total_bytes()))
+                let hw_tag = hw_ref
+                    .map(|h| format!(" · {}", h.evaluate(s).status.badge()))
+                    .unwrap_or_default();
+                match s.backend {
+                    VoiceBackend::NativeCpu => {
+                        if installed_for(id).is_some() {
+                            format!("{}  [Installed{hw_tag}]", s.name)
+                        } else {
+                            format!("{}  ({}{hw_tag})", s.name, compress::size(s.total_bytes()))
+                        }
+                    }
+                    VoiceBackend::LocalServer { .. } => {
+                        if installed_for(id).is_some() {
+                            format!("{}  [Ready · Auto-start{hw_tag}]", s.name)
+                        } else {
+                            format!("{}  [Auto-setup{hw_tag}]", s.name)
+                        }
+                    }
                 }
             };
             ui.add_enabled_ui(!busy, |ui| {
@@ -794,6 +1041,7 @@ impl ReadAloud {
                     .show_ui(ui, |ui| {
                         for id in VoiceModelId::ALL {
                             if ui.selectable_value(&mut self.selected_model, id, label_for(id)).clicked() {
+                                self.endpoint_input = self.settings.endpoint_for(id);
                                 self.voices_msg = None;
                             }
                         }
@@ -801,45 +1049,206 @@ impl ReadAloud {
             });
             ui.add_space(8.0);
 
-            // --- Metadata card ---
+            // --- Scrollable Model Metadata, Compatibility Verdict & Instructions ---
             let installed_dir = installed_for(self.selected_model);
+            let is_server = matches!(spec.backend, VoiceBackend::LocalServer { .. });
             let is_active = active_resolved.as_ref().is_some_and(|(_, id)| *id == self.selected_model);
-            egui::Frame::new()
-                .fill(p.hover)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(10))
+
+            egui::ScrollArea::vertical()
+                .id_salt("tts-voice-details-scroll")
+                .max_height(320.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(spec.summary);
-                    ui.add_space(6.0);
-                    let status_text = match (&installed_dir, is_active) {
-                        (Some(dir), true) => format!("Active — installed in {}", dir.display()),
-                        (Some(dir), false) => format!("Installed in {}", dir.display()),
-                        (None, _) => "Not downloaded yet".into(),
+                    // Hardware compatibility verdict for the selected model
+                    if let Some(hw) = &self.hardware {
+                        let compat = hw.evaluate(spec);
+                        let (badge_color, border_color) = match compat.status {
+                            CompatibilityStatus::Recommended => (ok_green, ok_green.gamma_multiply(0.45)),
+                            CompatibilityStatus::CanRunSlowly => (amber, amber.gamma_multiply(0.55)),
+                            CompatibilityStatus::Insufficient => (p.danger, p.danger.gamma_multiply(0.55)),
+                        };
+                        egui::Frame::new()
+                            .fill(p.hover)
+                            .stroke(Stroke::new(1.0, border_color))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(&compat.headline).strong().size(12.5).color(badge_color));
+                                for note in &compat.notes {
+                                    ui.add_space(2.0);
+                                    ui.label(RichText::new(format!("• {note}")).size(11.5).color(p.text));
+                                }
+                            });
+                        ui.add_space(8.0);
+                    }
+
+                    // Metadata & plain-English explanation card
+                    egui::Frame::new()
+                        .fill(p.hover)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(spec.summary).size(12.5));
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("What you should know").strong().size(12.0));
+                            ui.label(RichText::new(spec.what_to_know).size(11.8).color(p.weak));
+                            ui.add_space(6.0);
+
+                            let status_text = if is_server {
+                                match (&installed_dir, is_active) {
+                                    (Some(dir), true) => format!(
+                                        "Active — auto-starts on Play (installed in {})",
+                                        tts::runtime_dir(dir, self.selected_model).display()
+                                    ),
+                                    (Some(dir), false) => format!(
+                                        "Installed (auto-starts on Play) in {}",
+                                        tts::runtime_dir(dir, self.selected_model).display()
+                                    ),
+                                    (None, true) => format!(
+                                        "Active (external URL {}) — click Auto-install below for automatic local management",
+                                        self.settings.endpoint_for(self.selected_model)
+                                    ),
+                                    (None, false) => "Not set up yet — click Auto-install & set up below".into(),
+                                }
+                            } else {
+                                match (&installed_dir, is_active) {
+                                    (Some(dir), true) => format!("Active — installed in {}", dir.display()),
+                                    (Some(dir), false) => format!("Installed in {}", dir.display()),
+                                    (None, _) => "Not downloaded yet".into(),
+                                }
+                            };
+                            let status_color = if is_active {
+                                p.accent
+                            } else if installed_dir.is_some() {
+                                p.text
+                            } else {
+                                p.weak
+                            };
+                            meta_row(ui, "Status", &status_text, Some(status_color));
+                            meta_row(ui, "Hardware", spec.hardware.summary, None);
+                            meta_row(ui, "Quality", spec.quality, None);
+                            meta_row(ui, "Languages", spec.languages, None);
+                            if !is_server {
+                                meta_row(
+                                    ui,
+                                    "Download",
+                                    &format!("{} ({} files, SHA-256 verified)", compress::size(spec.total_bytes()), spec.files.len()),
+                                    None,
+                                );
+                            }
+                            meta_row(ui, "Architecture", spec.architecture, None);
+                            meta_row(ui, "License", spec.license, None);
+                            meta_row(ui, "Source", spec.source, None);
+                        });
+
+                    ui.add_space(8.0);
+
+                    // Setup & run instructions box
+                    egui::Frame::new()
+                        .fill(p.hover)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let hdr = if is_server {
+                                "How to set up and run this GPU model"
+                            } else {
+                                "How to install and use"
+                            };
+                            ui.label(RichText::new(hdr).strong().size(12.0));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(spec.setup_instructions).size(11.5).monospace())
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        });
+
+                    ui.add_space(8.0);
+
+                    // Voices folder (used for both native ONNX models and auto-managed runtimes)
+                    ui.label(RichText::new("Voices & runtimes folder").strong().size(12.0));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let field_w = (ui.available_width() - if custom_dir.is_some() { 150.0 } else { 88.0 }).max(160.0);
+                        let resp = ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.dir_input)
+                                .hint_text(&default_dir)
+                                .desired_width(field_w),
+                        );
+                        if resp.lost_focus() {
+                            self.apply_dir_input();
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("Browse…")).clicked() {
+                            action = Some(Action::BrowseVoicesDir(custom_dir.clone().or_else(tts::user_voices_dir)));
+                        }
+                        if custom_dir.is_some()
+                            && ui
+                                .add_enabled(!busy, egui::Button::new("Reset"))
+                                .on_hover_text("Use the default voices folder")
+                                .clicked()
+                        {
+                            self.dir_input.clear();
+                            self.apply_dir_input();
+                        }
+                    });
+                    let location_note = match &custom_dir {
+                        Some(d) if d.is_dir() => format!("Storing voices & isolated runtimes in {}", d.display()),
+                        Some(d) => format!("Folder will be created on install: {}", d.display()),
+                        None => format!("Default location: {default_dir} (or K_PDF_TTS_MODELS)"),
                     };
-                    let status_color = if is_active {
-                        p.accent
-                    } else if installed_dir.is_some() {
-                        p.text
-                    } else {
-                        p.weak
-                    };
-                    meta_row(ui, "Status", &status_text, Some(status_color));
-                    meta_row(ui, "Quality", spec.quality, None);
-                    meta_row(ui, "Languages", spec.languages, None);
-                    meta_row(
-                        ui,
-                        "Download size",
-                        &format!("{} ({} files, SHA-256 verified)", compress::size(spec.total_bytes()), spec.files.len()),
-                        None,
-                    );
-                    meta_row(ui, "Architecture", spec.architecture, None);
-                    meta_row(ui, "License", spec.license, None);
-                    meta_row(ui, "Source", spec.source, None);
+                    ui.label(RichText::new(location_note).size(11.0).color(p.weak));
+
+                    // Optional advanced server URL override for power users running on a remote GPU host
+                    if let VoiceBackend::LocalServer { default_endpoint, .. } = spec.backend {
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new(RichText::new("Advanced: custom / remote server URL").size(11.5).color(p.weak))
+                            .id_salt("tts-advanced-endpoint")
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Leave as default for automatic local startup. Only change this if you want k-pdf to connect to an already-running OpenAI-compatible server on another port or machine.")
+                                        .size(11.0)
+                                        .color(p.weak),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let is_custom = self.endpoint_input.trim() != default_endpoint
+                                        && !self.endpoint_input.trim().is_empty();
+                                    let field_w = (ui.available_width() - if is_custom { 172.0 } else { 112.0 }).max(150.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.endpoint_input)
+                                            .hint_text(default_endpoint)
+                                            .desired_width(field_w),
+                                    );
+                                    if resp.lost_focus() {
+                                        self.settings.set_endpoint_for(self.selected_model, &self.endpoint_input);
+                                        let _ = self.settings.save();
+                                    }
+                                    if ui
+                                        .add_enabled(self.probe_rx.is_none(), egui::Button::new("Test connection"))
+                                        .clicked()
+                                    {
+                                        self.settings.set_endpoint_for(self.selected_model, &self.endpoint_input);
+                                        let _ = self.settings.save();
+                                        let url = self.settings.endpoint_for(self.selected_model);
+                                        self.start_server_probe(ctx, url);
+                                    }
+                                    if is_custom && ui.button("Reset").clicked() {
+                                        self.endpoint_input = default_endpoint.to_string();
+                                        self.settings.set_endpoint_for(self.selected_model, default_endpoint);
+                                        let _ = self.settings.save();
+                                    }
+                                });
+                            });
+                    }
                 });
 
-            // --- Download progress ---
+            // --- Download / Auto-setup progress ---
             if let Some(dl) = &self.download {
                 let prog = dl.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 ui.add_space(10.0);
@@ -865,6 +1274,16 @@ impl ReadAloud {
                 };
                 ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
                 ctx.request_repaint_after(Duration::from_millis(80));
+            } else if let Some(job) = &self.setup_job {
+                let st = job.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                ui.add_space(10.0);
+                let frac = ((st.step_index as f32 + 0.35) / st.step_count.max(1) as f32).clamp(0.05, 0.98);
+                let label = format!("Step {}/{}: {}", st.step_index + 1, st.step_count, st.stage);
+                ui.add(egui::ProgressBar::new(frac).text(label).animate(true));
+                if !st.detail.is_empty() {
+                    ui.label(RichText::new(&st.detail).size(11.0).color(p.weak).monospace());
+                }
+                ctx.request_repaint_after(Duration::from_millis(120));
             }
 
             if let Some((is_err, msg)) = &self.voices_msg {
@@ -872,11 +1291,68 @@ impl ReadAloud {
                 ui.colored_label(if *is_err { p.danger } else { p.accent }, msg);
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if let Some(dl) = &self.download {
                     if ui.button("Cancel download").clicked() {
                         dl.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if let Some(job) = &self.setup_job {
+                    if ui.button("Cancel setup").clicked() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if is_server {
+                    if installed_dir.is_none() {
+                        let label = format!("Auto-install & set up (~{:.1} GB)", spec.hardware.disk_mb as f64 / 1024.0);
+                        if theme::primary_button(ui, &label).clicked() {
+                            self.start_managed_setup(ctx, self.selected_model);
+                        }
+                        if ui
+                            .button("Use custom URL")
+                            .on_hover_text("Skip local auto-install and connect to an external OpenAI-compatible server")
+                            .clicked()
+                        {
+                            self.settings.set_endpoint_for(self.selected_model, &self.endpoint_input);
+                            self.settings.model = self.selected_model;
+                            self.settings.speaker = self.settings.effective_speaker_for(self.selected_model);
+                            if let Err(e) = self.settings.save() {
+                                self.voices_msg = Some((true, format!("Could not save voice choice: {e}")));
+                            } else {
+                                self.voices_msg = Some((
+                                    false,
+                                    format!(
+                                        "Switched to {} ({}).",
+                                        spec.name,
+                                        self.settings.endpoint_for(self.selected_model)
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        if !is_active {
+                            if theme::primary_button(ui, "Use this voice").clicked() {
+                                self.settings.set_endpoint_for(self.selected_model, &self.endpoint_input);
+                                self.settings.model = self.selected_model;
+                                self.settings.speaker = self.settings.effective_speaker_for(self.selected_model);
+                                if let Err(e) = self.settings.save() {
+                                    self.voices_msg = Some((true, format!("Could not save voice choice: {e}")));
+                                } else {
+                                    self.voices_msg = Some((
+                                        false,
+                                        format!("Switched to {} (auto-starts on Play).", spec.name),
+                                    ));
+                                }
+                            }
+                        } else {
+                            ui.label(RichText::new("Currently active").color(p.accent));
+                        }
+                        if ui
+                            .button("Remove runtime")
+                            .on_hover_text("Delete isolated Python environment to free disk space")
+                            .clicked()
+                        {
+                            self.delete_managed_runtime(self.selected_model);
+                        }
                     }
                 } else if installed_dir.is_none() {
                     let label = format!("Download ({})", compress::size(spec.total_bytes()));
@@ -887,6 +1363,7 @@ impl ReadAloud {
                     if !is_active {
                         if theme::primary_button(ui, "Use this voice").clicked() {
                             self.settings.model = self.selected_model;
+                            self.settings.speaker = self.settings.effective_speaker_for(self.selected_model);
                             if let Err(e) = self.settings.save() {
                                 self.voices_msg = Some((true, format!("Could not save voice choice: {e}")));
                             } else {
@@ -1071,11 +1548,23 @@ fn run_speak_session(
     };
 
     // Load or reuse the neural TTS engine.
-    let need_reload = loaded.as_ref().is_none_or(|l| l.dir != dir || l.id != model_id);
+    let effective_speaker = settings.effective_speaker_for(model_id);
+    let endpoint = settings.endpoint_for(model_id);
+    let need_reload = loaded
+        .as_ref()
+        .is_none_or(|l| l.dir != dir || l.id != model_id || l.endpoint != endpoint);
     if need_reload {
         *loaded = None;
-        match TtsEngine::load(&dir, model_id, &settings.speaker) {
-            Ok(engine) => *loaded = Some(LoadedEngine { dir, id: model_id, engine }),
+        let ep_opt = (!endpoint.is_empty()).then_some(endpoint.as_str());
+        match TtsEngine::load_with_endpoint(&dir, model_id, &effective_speaker, ep_opt, stop) {
+            Ok(engine) => {
+                *loaded = Some(LoadedEngine {
+                    dir,
+                    id: model_id,
+                    endpoint,
+                    engine,
+                })
+            }
             Err(e) => {
                 let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                 st.state = PlayState::Idle;
@@ -1085,7 +1574,7 @@ fn run_speak_session(
             }
         }
     } else if let Some(l) = loaded.as_mut()
-        && let Err(e) = l.engine.set_speaker(&settings.speaker)
+        && let Err(e) = l.engine.set_speaker(&effective_speaker)
     {
         let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
         st.state = PlayState::Idle;
@@ -1095,10 +1584,15 @@ fn run_speak_session(
     }
 
     let engine_label = match model_id {
-        VoiceModelId::Supertonic2 => format!("Supertonic 2 ({})", settings.speaker),
+        VoiceModelId::Supertonic2 => format!("Supertonic 2 ({effective_speaker})"),
+        VoiceModelId::Kokoro82m => format!("Kokoro-82M ({effective_speaker})"),
         VoiceModelId::PiperLessac => "Piper Lessac".into(),
         VoiceModelId::PiperRyan => "Piper Ryan".into(),
         VoiceModelId::PiperCori => "Piper Cori".into(),
+        VoiceModelId::Chatterbox => "Chatterbox (local GPU server)".into(),
+        VoiceModelId::Orpheus3b => format!("Orpheus 3B ({effective_speaker})"),
+        VoiceModelId::F5Tts => "F5-TTS (local GPU server)".into(),
+        VoiceModelId::SesameCsm => format!("Sesame CSM-1B (speaker {effective_speaker})"),
     };
     {
         let mut st = status.lock().unwrap_or_else(|e| e.into_inner());

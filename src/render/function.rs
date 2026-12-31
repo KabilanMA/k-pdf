@@ -153,6 +153,35 @@ impl Function {
                             decode_out(j, a + (b - a) * frac)
                         })
                         .collect()
+                } else if size.len() <= 6 {
+                    // Multilinear interpolation (bilinear for 2D shadings,
+                    // trilinear/quadlinear for 3D/4D color transforms).
+                    let d = size.len();
+                    let lo: Vec<usize> = pos.iter().map(|p| p.floor() as usize).collect();
+                    let hi: Vec<usize> = lo.iter().zip(size).map(|(&i, &s)| (i + 1).min(s - 1)).collect();
+                    let frac: Vec<f64> = pos.iter().map(|p| p.fract()).collect();
+                    let mut acc = vec![0.0f64; *outputs];
+                    let mut coords = vec![0usize; d];
+                    for mask in 0..(1usize << d) {
+                        let mut weight = 1.0;
+                        for k in 0..d {
+                            if (mask >> k) & 1 != 0 {
+                                coords[k] = hi[k];
+                                weight *= frac[k];
+                            } else {
+                                coords[k] = lo[k];
+                                weight *= 1.0 - frac[k];
+                            }
+                        }
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let base = index_of(&coords);
+                        for (j, slot) in acc.iter_mut().enumerate() {
+                            *slot += weight * samples.get(base + j).copied().unwrap_or(0.0);
+                        }
+                    }
+                    acc.into_iter().enumerate().map(|(j, v)| decode_out(j, v)).collect()
                 } else {
                     let coords: Vec<usize> = pos.iter().map(|p| p.round() as usize).collect();
                     let base = index_of(&coords);
@@ -400,5 +429,21 @@ mod tests {
         };
         assert_eq!(s.eval(&[0.25]), vec![0.5]);
         assert_eq!(s.eval(&[0.75]), vec![0.5]);
+    }
+
+    #[test]
+    fn sampled_2d_uses_bilinear_interpolation() {
+        // 2×2 grid: (0,0)=0, (1,0)=1, (0,1)=0, (1,1)=1 -> at (0.5, 0.5) should be 0.5,
+        // and (0,0)=0, (1,0)=0, (0,1)=0, (1,1)=1 -> at (0.5, 0.5) should be 0.25.
+        let f = Function::Sampled {
+            domain: vec![0.0, 1.0, 0.0, 1.0],
+            encode: vec![0.0, 1.0, 0.0, 1.0],
+            decode: vec![0.0, 1.0],
+            size: vec![2, 2],
+            outputs: 1,
+            samples: vec![0.0, 0.0, 0.0, 1.0],
+        };
+        let v = f.eval(&[0.5, 0.5])[0];
+        assert!((v - 0.25).abs() < 1e-9, "expected 0.25, got {v}");
     }
 }

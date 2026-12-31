@@ -15,6 +15,7 @@
 //! # Ok::<(), k_pdf::Error>(())
 //! ```
 
+mod bidi;
 mod ccitt;
 mod hash;
 // JPEG decoding (jpeg-decoder, made part of k-pdf: see the module).

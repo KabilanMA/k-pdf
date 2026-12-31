@@ -20,18 +20,38 @@ pub enum ModelId {
     Ocrs,
     /// PaddleOCR PP-OCRv6 Mobile Tiny ONNX (49 languages, ~6 MB).
     PpOcrV6Tiny,
-    /// PaddleOCR PP-OCRv6 Mobile Small ONNX (50 languages incl. Japanese, ~30 MB).
+    /// PaddleOCR PP-OCRv6 Mobile Small ONNX (50 languages incl. Chinese & Japanese, ~31 MB).
     PpOcrV6Small,
+    /// PaddleOCR PP-OCRv5 Korean + English (~23 MB; shares PP-OCRv6 Small detector).
+    PpOcrKorean,
+    /// PaddleOCR PP-OCRv3 Arabic, Persian/Farsi & Urdu (RTL, ~19 MB; shares PP-OCRv6 Small detector).
+    PpOcrArabic,
+    /// PaddleOCR PP-OCRv5 Cyrillic / East Slavic (~18 MB; shares PP-OCRv6 Small detector).
+    PpOcrCyrillic,
+    /// PaddleOCR PP-OCRv3 Devanagari: Hindi, Marathi, Nepali, Sanskrit (~19 MB; shares PP-OCRv6 Small detector).
+    PpOcrDevanagari,
 }
 
 impl ModelId {
-    pub const ALL: [ModelId; 3] = [ModelId::Ocrs, ModelId::PpOcrV6Tiny, ModelId::PpOcrV6Small];
+    pub const ALL: [ModelId; 7] = [
+        ModelId::Ocrs,
+        ModelId::PpOcrV6Tiny,
+        ModelId::PpOcrV6Small,
+        ModelId::PpOcrKorean,
+        ModelId::PpOcrArabic,
+        ModelId::PpOcrCyrillic,
+        ModelId::PpOcrDevanagari,
+    ];
 
     pub fn spec(self) -> &'static ModelSpec {
         match self {
             ModelId::Ocrs => &MODELS[0],
             ModelId::PpOcrV6Tiny => &MODELS[1],
             ModelId::PpOcrV6Small => &MODELS[2],
+            ModelId::PpOcrKorean => &MODELS[3],
+            ModelId::PpOcrArabic => &MODELS[4],
+            ModelId::PpOcrCyrillic => &MODELS[5],
+            ModelId::PpOcrDevanagari => &MODELS[6],
         }
     }
 
@@ -70,7 +90,16 @@ impl ModelSpec {
     }
 }
 
-pub const MODELS: [ModelSpec; 3] = [
+/// Shared multilingual text detector used by PP-OCRv6 Small and the
+/// language-specific PaddleOCR packs (downloaded once and reused).
+const SHARED_PADDLE_DET: ModelFile = ModelFile {
+    name: "PP-OCRv6_det_small.onnx",
+    url: "https://huggingface.co/m92/rapidocr-pp-ocrv6-small-onnx/resolve/main/PP-OCRv6_det_small.onnx",
+    sha256: "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
+    bytes: 9_929_594,
+};
+
+pub const MODELS: [ModelSpec; 7] = [
     ModelSpec {
         id: ModelId::Ocrs,
         key: "ocrs",
@@ -98,7 +127,7 @@ pub const MODELS: [ModelSpec; 3] = [
     ModelSpec {
         id: ModelId::PpOcrV6Tiny,
         key: "pp-ocrv6-tiny",
-        name: "PP-OCRv6 Mobile (Tiny)",
+        name: "PP-OCRv6 Mobile (Tiny — Chinese & Latin)",
         summary: "Ultra-compact multilingual mobile OCR tier from PaddleOCR v3.7 / RapidOCR. Smallest download and fastest CPU speed.",
         languages: "49 languages (Chinese, English, and 47 Latin scripts)",
         architecture: "PPLCNetV4 + DBNet + CTC (1.5M params, 6,904-char embedded dictionary)",
@@ -122,24 +151,119 @@ pub const MODELS: [ModelSpec; 3] = [
     ModelSpec {
         id: ModelId::PpOcrV6Small,
         key: "pp-ocrv6-small",
-        name: "PP-OCRv6 Mobile (Small)",
-        summary: "Higher-accuracy multilingual mobile OCR tier from PaddleOCR v3.7 / RapidOCR. Adds Japanese and a wider 18,708-char dictionary.",
+        name: "PP-OCRv6 Mobile (Small — Chinese, Japanese & Latin)",
+        summary: "Higher-accuracy multilingual mobile OCR tier from PaddleOCR v3.7 / RapidOCR. Adds Japanese and a wider 18,708-char dictionary (horizontal and vertical text).",
         languages: "50 languages (Chinese, Japanese, English, and 47 Latin scripts)",
         architecture: "PPLCNetV4 + LightSVTR + CTC (7.7M params, 18,708-char embedded dictionary)",
         license: "Apache-2.0",
         source: "RapidAI/RapidOCR v3.10.0 via Hugging Face (m92/rapidocr-pp-ocrv6-small-onnx)",
         files: &[
-            ModelFile {
-                name: "PP-OCRv6_det_small.onnx",
-                url: "https://huggingface.co/m92/rapidocr-pp-ocrv6-small-onnx/resolve/main/PP-OCRv6_det_small.onnx",
-                sha256: "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
-                bytes: 9_929_594,
-            },
+            SHARED_PADDLE_DET,
             ModelFile {
                 name: "PP-OCRv6_rec_small.onnx",
                 url: "https://huggingface.co/m92/rapidocr-pp-ocrv6-small-onnx/resolve/main/PP-OCRv6_rec_small.onnx",
                 sha256: "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
                 bytes: 21_234_383,
+            },
+        ],
+    },
+    ModelSpec {
+        id: ModelId::PpOcrKorean,
+        key: "pp-ocr-korean",
+        name: "PP-OCRv5 Mobile (Korean & English)",
+        summary: "Korean Hangul and English scan recognition from PaddleOCR PP-OCRv5 (shares the PP-OCRv6 Small detector if already downloaded).",
+        languages: "Korean (Hangul) and English",
+        architecture: "PP-OCRv6 DBNet + PP-OCRv5 Mobile SVTR + CTC (11,945-char dictionary)",
+        license: "Apache-2.0",
+        source: "PaddleOCR PP-OCRv5 via Hugging Face (monkt/paddleocr-onnx)",
+        files: &[
+            SHARED_PADDLE_DET,
+            ModelFile {
+                name: "PP-OCRv5_rec_korean.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/korean/rec.onnx",
+                sha256: "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa",
+                bytes: 13_401_252,
+            },
+            ModelFile {
+                name: "PP-OCRv5_dict_korean.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/korean/dict.txt",
+                sha256: "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7",
+                bytes: 47_451,
+            },
+        ],
+    },
+    ModelSpec {
+        id: ModelId::PpOcrArabic,
+        key: "pp-ocr-arabic",
+        name: "PP-OCRv3 Mobile (Arabic, Persian & Urdu — RTL)",
+        summary: "Right-to-left Arabic script recognition for Arabic, Persian (Farsi), and Urdu scans (shares the PP-OCRv6 Small detector if already downloaded).",
+        languages: "Arabic, Persian (Farsi), Urdu, and Latin digits/words",
+        architecture: "PP-OCRv6 DBNet + PP-OCRv3 Arabic Mobile CTC (161-char dictionary, RTL reordering)",
+        license: "Apache-2.0",
+        source: "PaddleOCR PP-OCRv3 via Hugging Face (monkt/paddleocr-onnx)",
+        files: &[
+            SHARED_PADDLE_DET,
+            ModelFile {
+                name: "PP-OCRv3_rec_arabic.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/arabic/rec.onnx",
+                sha256: "7982d371612785238fd99080cff36354deaec84fdc6ff7da9c82af4243fa0c9a",
+                bytes: 8_978_664,
+            },
+            ModelFile {
+                name: "PP-OCRv3_dict_arabic.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/arabic/dict.txt",
+                sha256: "637c27c88512c22089bef927b34ada08f748dc132ac70facd68d8202384c2726",
+                bytes: 405,
+            },
+        ],
+    },
+    ModelSpec {
+        id: ModelId::PpOcrCyrillic,
+        key: "pp-ocr-cyrillic",
+        name: "PP-OCRv5 Mobile (Cyrillic — Russian & East Slavic)",
+        summary: "Cyrillic script recognition from PaddleOCR PP-OCRv5 for Russian, Ukrainian, Belarusian, Bulgarian, and English scans.",
+        languages: "Russian, Ukrainian, Belarusian, Bulgarian, and English",
+        architecture: "PP-OCRv6 DBNet + PP-OCRv5 Mobile SVTR + CTC (517-char dictionary)",
+        license: "Apache-2.0",
+        source: "PaddleOCR PP-OCRv5 via Hugging Face (monkt/paddleocr-onnx)",
+        files: &[
+            SHARED_PADDLE_DET,
+            ModelFile {
+                name: "PP-OCRv5_rec_eslav.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/eslav/rec.onnx",
+                sha256: "dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee",
+                bytes: 7_870_092,
+            },
+            ModelFile {
+                name: "PP-OCRv5_dict_eslav.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/eslav/dict.txt",
+                sha256: "3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb",
+                bytes: 1_663,
+            },
+        ],
+    },
+    ModelSpec {
+        id: ModelId::PpOcrDevanagari,
+        key: "pp-ocr-devanagari",
+        name: "PP-OCRv3 Mobile (Devanagari — Hindi & Marathi)",
+        summary: "Devanagari script recognition for Hindi, Marathi, Nepali, and Sanskrit scans (shares the PP-OCRv6 Small detector if already downloaded).",
+        languages: "Hindi, Marathi, Nepali, Sanskrit, and Latin digits/words",
+        architecture: "PP-OCRv6 DBNet + PP-OCRv3 Devanagari Mobile CTC (167-char dictionary)",
+        license: "Apache-2.0",
+        source: "PaddleOCR PP-OCRv3 via Hugging Face (monkt/paddleocr-onnx)",
+        files: &[
+            SHARED_PADDLE_DET,
+            ModelFile {
+                name: "PP-OCRv3_rec_hindi.onnx",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/hindi/rec.onnx",
+                sha256: "43df175fa3c877fbf7bcc4e5bd1e203e24ec450cd3ea96c9e802c86e39a4d4cf",
+                bytes: 8_980_224,
+            },
+            ModelFile {
+                name: "PP-OCRv3_dict_hindi.txt",
+                url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/hindi/dict.txt",
+                sha256: "b5f1be6d8bbff1a19fb96c5d4ca96a423380234bb7d2ce0e07b5838adb4d18ea",
+                bytes: 508,
             },
         ],
     },

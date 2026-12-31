@@ -18,7 +18,7 @@ use ttf_parser::{Face, GlyphId, PlatformId};
 use super::type1::Type1Font;
 use crate::document::Document;
 use crate::encoding::glyph_name_to_unicode;
-use crate::font::Font;
+use crate::font::{Font, ScriptHint};
 use crate::object::{Dictionary, Object, Stream};
 
 /// Font file bytes: owned (decoded from the PDF) or memory-mapped (system).
@@ -102,7 +102,7 @@ impl RenderFont {
                 .and_then(|d| doc.get_resolved(d, b"Flags").ok())
                 .and_then(|o| o.as_i64())
                 .unwrap_or(0);
-            if let Some((data, index)) = system.find(base.as_deref().unwrap_or(""), flags, font.info.composite) {
+            if let Some((data, index)) = system.find(base.as_deref().unwrap_or(""), flags, font.info.script, font.info.composite) {
                 font.program = Program::Sfnt { data, index };
                 font.substitute = true;
             }
@@ -146,11 +146,11 @@ impl RenderFont {
     }
 
     /// Glyph outline in text space for a font size of 1 (y up).
-    pub fn glyph(&self, code: u32) -> Option<Rc<Path>> {
+    pub fn glyph(&self, code: u32, system: &mut SystemFonts) -> Option<Rc<Path>> {
         if let Some(cached) = self.glyphs.borrow().get(&code) {
             return cached.clone();
         }
-        let path = self.build_glyph(code).map(Rc::new);
+        let path = self.build_glyph(code, system).map(Rc::new);
         self.glyphs.borrow_mut().insert(code, path.clone());
         path
     }
@@ -189,25 +189,25 @@ impl RenderFont {
         }
     }
 
-    fn build_glyph(&self, code: u32) -> Option<Path> {
+    fn build_glyph(&self, code: u32, system: &mut SystemFonts) -> Option<Path> {
         match &self.program {
             Program::Sfnt { data, index } => {
                 let face = Face::parse(data, *index).ok()?;
-                let gid = self.sfnt_gid(&face, code)?;
-                let mut b = Builder(PathBuilder::new());
-                face.outline_glyph(gid, &mut b)?;
-                let path = b.0.finish()?;
-                let upem = face.units_per_em() as f32;
-                let mut sx = 1.0 / upem;
-                // A substitute font is stretched to the PDF's glyph width.
-                if self.substitute
-                    && let (Some(pdf_w), Some(adv)) = (self.info.declared_width(code), face.glyph_hor_advance(gid))
-                    && adv > 0
-                    && pdf_w > 0.0
-                {
-                    sx = (pdf_w * 0.001) as f32 / adv as f32;
+                if let Some(gid) = self.sfnt_gid(&face, code) {
+                    return self.outline_sfnt_glyph(&face, gid, code);
                 }
-                path.transform(Transform::from_scale(sx, 1.0 / upem))
+                // For substitute fonts (unembedded CJK / Arabic / Hebrew / mixed
+                // scripts), fall back per character to any system font that has
+                // the glyph.
+                if self.substitute
+                    && let Some(ch) = self.unicode(code)
+                    && let Some((fb_data, fb_index)) = system.find_for_char(ch, self.info.script)
+                    && let Ok(fb_face) = Face::parse(&fb_data, fb_index)
+                    && let Some(gid) = fb_face.glyph_index(ch).filter(|g| g.0 != 0)
+                {
+                    return self.outline_sfnt_glyph(&fb_face, gid, code);
+                }
+                None
             }
             Program::Cff(data, repaired) => {
                 let outline = |data: &[u8]| {
@@ -241,6 +241,23 @@ impl RenderFont {
             }
             Program::Type3 { .. } | Program::None => None,
         }
+    }
+
+    fn outline_sfnt_glyph(&self, face: &Face, gid: GlyphId, code: u32) -> Option<Path> {
+        let mut b = Builder(PathBuilder::new());
+        face.outline_glyph(gid, &mut b)?;
+        let path = b.0.finish()?;
+        let upem = face.units_per_em() as f32;
+        let mut sx = 1.0 / upem;
+        // A substitute font is stretched to the PDF's glyph width.
+        if self.substitute
+            && let (Some(pdf_w), Some(adv)) = (self.info.declared_width(code), face.glyph_hor_advance(gid))
+            && adv > 0
+            && pdf_w > 0.0
+        {
+            sx = (pdf_w * 0.001) as f32 / adv as f32;
+        }
+        path.transform(Transform::from_scale(sx, 1.0 / upem))
     }
 
     /// The character a code stands for, used to look glyphs up by Unicode.
@@ -411,17 +428,98 @@ impl ttf_parser::OutlineBuilder for Builder {
 pub(crate) struct SystemFonts {
     db: Option<fontdb::Database>,
     loaded: HashMap<fontdb::ID, Rc<FontData>>,
+    /// Cached per-script fallback faces for mixed-script character lookups.
+    script_faces: HashMap<ScriptHint, Vec<(Rc<FontData>, u32)>>,
+}
+
+fn script_candidates(script: ScriptHint, serif: bool) -> &'static [&'static str] {
+    match script {
+        ScriptHint::CjkSc => {
+            if serif {
+                &["Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "SimSun", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Droid Sans Fallback"]
+            } else {
+                &["Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "SimHei", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Noto Sans CJK JP", "Droid Sans Fallback"]
+            }
+        }
+        ScriptHint::CjkTc => {
+            if serif {
+                &["Noto Serif CJK TC", "Source Han Serif TC", "Songti TC", "PMingLiU", "Noto Sans CJK TC", "Noto Sans CJK SC", "Droid Sans Fallback"]
+            } else {
+                &["Noto Sans CJK TC", "Source Han Sans TC", "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK SC", "Noto Sans CJK JP", "Droid Sans Fallback"]
+            }
+        }
+        ScriptHint::CjkJp => {
+            if serif {
+                &["Noto Serif CJK JP", "Source Han Serif JP", "Hiragino Mincho ProN", "Yu Mincho", "MS Mincho", "IPAMincho", "Noto Sans CJK JP", "Droid Sans Fallback"]
+            } else {
+                &["Noto Sans CJK JP", "Source Han Sans JP", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", "MS Gothic", "IPAGothic", "Noto Sans CJK SC", "Droid Sans Fallback"]
+            }
+        }
+        ScriptHint::CjkKr => {
+            if serif {
+                &["Noto Serif CJK KR", "Source Han Serif K", "AppleMyungjo", "Batang", "Noto Sans CJK KR", "NanumGothic", "Droid Sans Fallback"]
+            } else {
+                &["Noto Sans CJK KR", "Source Han Sans K", "Apple SD Gothic Neo", "Malgun Gothic", "NanumGothic", "UnDotum", "Noto Sans CJK JP", "Noto Sans CJK SC", "Droid Sans Fallback"]
+            }
+        }
+        ScriptHint::Arabic => &[
+            "Noto Naskh Arabic",
+            "Noto Sans Arabic",
+            "Amiri",
+            "Scheherazade New",
+            "Geeza Pro",
+            "Tahoma",
+            "DejaVu Sans",
+            "FreeSans",
+            "Arial",
+        ],
+        ScriptHint::Hebrew => &[
+            "Noto Sans Hebrew",
+            "Noto Serif Hebrew",
+            "Arial Hebrew",
+            "David",
+            "Miriam",
+            "DejaVu Sans",
+            "FreeSans",
+            "Liberation Sans",
+        ],
+        ScriptHint::Latin => &[],
+    }
 }
 
 impl SystemFonts {
-    /// Finds a stand-in for the PDF font `base_font` (e.g. `Helvetica-Bold`).
-    pub fn find(&mut self, base_font: &str, flags: i64, cjk: bool) -> Option<(Rc<FontData>, u32)> {
-        let db = self.db.get_or_insert_with(|| {
+    fn db(&mut self) -> &fontdb::Database {
+        self.db.get_or_insert_with(|| {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
             db
-        });
+        })
+    }
 
+    fn load_id(&mut self, id: fontdb::ID) -> Option<(Rc<FontData>, u32)> {
+        if let Some(data) = self.loaded.get(&id).cloned() {
+            let index = self.db().face(id)?.index;
+            return Some((data, index));
+        }
+        let (index, source) = {
+            let face = self.db().face(id)?;
+            (face.index, face.source.clone())
+        };
+        let data = match source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                let file = std::fs::File::open(path).ok()?;
+                // SAFETY: read-only map of a system font file.
+                FontData::Mapped(unsafe { memmap2::Mmap::map(&file).ok()? })
+            }
+            fontdb::Source::Binary(bytes) => FontData::Owned((*bytes).as_ref().to_vec()),
+        };
+        let data = Rc::new(data);
+        self.loaded.insert(id, data.clone());
+        Some((data, index))
+    }
+
+    /// Finds a stand-in for the PDF font `base_font` (e.g. `Helvetica-Bold`).
+    pub fn find(&mut self, base_font: &str, flags: i64, script: ScriptHint, composite: bool) -> Option<(Rc<FontData>, u32)> {
         // Drop a subset tag like `ABCDEF+`.
         let name = match base_font.split_once('+') {
             Some((tag, rest)) if tag.len() == 6 => rest,
@@ -432,13 +530,20 @@ impl SystemFonts {
         let bold = has(&["bold", "black", "heavy", "semibold", "demi"]) || flags & 0x40000 != 0;
         let italic = has(&["italic", "oblique"]) || flags & 0x40 != 0;
         let fixed = has(&["courier", "mono", "consol", "typewriter"]) || flags & 1 != 0;
-        let serif = has(&["times", "roman", "serif", "georgia", "garamond", "minion", "book", "palatino", "cmr", "century"])
-            || (flags & 2 != 0 && !has(&["sans"]));
+        let serif = has(&["times", "roman", "serif", "georgia", "garamond", "minion", "book", "palatino", "cmr", "century", "mincho", "song", "ming", "batang", "myungjo", "naskh", "amiri"])
+            || (flags & 2 != 0 && !has(&["sans", "gothic", "hei"]));
 
         // The family named in the PDF, e.g. "Arial" from "Arial,Bold".
         let family: String = name.split([',', '-']).next().unwrap_or("").to_string();
-        let candidates: &[&str] = if cjk {
-            &["Noto Sans CJK JP", "Noto Sans CJK SC", "Noto Serif CJK JP", "Source Han Sans", "WenQuanYi Micro Hei", "Droid Sans Fallback"]
+        let effective_script = if script != ScriptHint::Latin {
+            script
+        } else if composite {
+            ScriptHint::CjkJp
+        } else {
+            ScriptHint::Latin
+        };
+        let candidates: &[&str] = if effective_script != ScriptHint::Latin {
+            script_candidates(effective_script, serif)
         } else if has(&["symbol"]) {
             &["Standard Symbols PS", "Symbol", "OpenSymbol", "DejaVu Sans"]
         } else if has(&["dingbat"]) {
@@ -467,22 +572,55 @@ impl SystemFonts {
             stretch: fontdb::Stretch::Normal,
             style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
         };
-        let id = db.query(&query)?;
-        let face = db.face(id)?;
-        let index = face.index;
-        if let Some(data) = self.loaded.get(&id) {
-            return Some((data.clone(), index));
-        }
-        let data = match &face.source {
-            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
-                let file = std::fs::File::open(path).ok()?;
-                // SAFETY: read-only map of a system font file.
-                FontData::Mapped(unsafe { memmap2::Mmap::map(&file).ok()? })
+        let id = self.db().query(&query)?;
+        self.load_id(id)
+    }
+
+    /// Finds any system font that contains a glyph for `ch`.
+    pub fn find_for_char(&mut self, ch: char, hint: ScriptHint) -> Option<(Rc<FontData>, u32)> {
+        let script = if crate::bidi::is_arabic_char(ch) {
+            ScriptHint::Arabic
+        } else if crate::bidi::is_hebrew_char(ch) {
+            ScriptHint::Hebrew
+        } else if crate::bidi::is_hangul_char(ch) {
+            ScriptHint::CjkKr
+        } else if crate::bidi::is_kana_char(ch) {
+            ScriptHint::CjkJp
+        } else if crate::bidi::is_cjk_char(ch) {
+            if matches!(hint, ScriptHint::CjkSc | ScriptHint::CjkTc | ScriptHint::CjkJp | ScriptHint::CjkKr) {
+                hint
+            } else {
+                ScriptHint::CjkSc
             }
-            fontdb::Source::Binary(bytes) => FontData::Owned((**bytes).as_ref().to_vec()),
+        } else {
+            hint
         };
-        let data = Rc::new(data);
-        self.loaded.insert(id, data.clone());
-        Some((data, index))
+
+        if !self.script_faces.contains_key(&script) {
+            let mut ids = Vec::new();
+            for &name in script_candidates(script, false) {
+                let q = fontdb::Query {
+                    families: &[fontdb::Family::Name(name)],
+                    ..fontdb::Query::default()
+                };
+                if let Some(id) = self.db().query(&q)
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+            let faces: Vec<_> = ids.into_iter().filter_map(|id| self.load_id(id)).collect();
+            self.script_faces.insert(script, faces);
+        }
+        if let Some(faces) = self.script_faces.get(&script) {
+            for (data, index) in faces {
+                if let Ok(face) = Face::parse(data, *index)
+                    && face.glyph_index(ch).is_some_and(|g| g.0 != 0)
+                {
+                    return Some((data.clone(), *index));
+                }
+            }
+        }
+        None
     }
 }

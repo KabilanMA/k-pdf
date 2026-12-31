@@ -122,12 +122,20 @@ fn transcode(data: &[u8], progressive: bool) -> Option<Vec<u8>> {
     out
 }
 
-/// Encodes 8-bit gray (`channels` 1) or RGB (3) pixels as a JPEG of the
-/// given quality (1–100), with optimized Huffman tables. Used for scanned
-/// pages (see `crate::scan`).
-pub(crate) fn encode(pixels: &[u8], width: u32, height: u32, channels: u8, quality: u8) -> Option<Vec<u8>> {
+/// Encodes 8-bit gray (`channels` 1), RGB (3), or CMYK (4) pixels as a JPEG of
+/// the given quality (1–100). When `best` is true, uses MozJPEG's progressive
+/// scan + trellis optimization (smaller files at the same visual quality);
+/// otherwise uses the fast baseline profile with optimal Huffman tables.
+pub(crate) fn encode_with_profile(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: u8,
+    quality: u8,
+    best: bool,
+) -> Option<Vec<u8>> {
     let stride = width as usize * channels as usize;
-    if width == 0 || height == 0 || !matches!(channels, 1 | 3) || pixels.len() < stride * height as usize {
+    if width == 0 || height == 0 || !matches!(channels, 1 | 3 | 4) || pixels.len() < stride * height as usize {
         return None;
     }
     let mut err: Box<jpeg_error_mgr> = Box::new(unsafe { std::mem::zeroed() });
@@ -146,13 +154,26 @@ pub(crate) fn encode(pixels: &[u8], width: u32, height: u32, channels: u8, quali
         c.image_width = width;
         c.image_height = height;
         c.input_components = channels as i32;
-        c.in_color_space = if channels == 1 { J_COLOR_SPACE::JCS_GRAYSCALE } else { J_COLOR_SPACE::JCS_RGB };
-        // The libjpeg-turbo profile: MozJPEG's default trellis search is
-        // several times slower for little gain on scanned pages.
-        jpeg_c_set_int_param(&mut c, J_INT_PARAM::JINT_COMPRESS_PROFILE, JCP_FASTEST as i32);
+        c.in_color_space = match channels {
+            1 => J_COLOR_SPACE::JCS_GRAYSCALE,
+            3 => J_COLOR_SPACE::JCS_RGB,
+            4 => J_COLOR_SPACE::JCS_CMYK,
+            _ => unreachable!(),
+        };
+        if !best {
+            // The libjpeg-turbo profile: fast baseline with optimal Huffman tables.
+            jpeg_c_set_int_param(&mut c, J_INT_PARAM::JINT_COMPRESS_PROFILE, JCP_FASTEST as i32);
+        }
         jpeg_set_defaults(&mut c);
+        if channels == 4 {
+            // Avoid Adobe APP14 YCCK inversion assumptions — keep raw CMYK samples.
+            c.write_Adobe_marker = 0;
+        }
         jpeg_set_quality(&mut c, quality.clamp(1, 100) as i32, 1);
         c.optimize_coding = 1;
+        if best {
+            jpeg_simple_progression(&mut c);
+        }
         jpeg_start_compress(&mut c, 1);
         while c.next_scanline < c.image_height {
             let row = pixels[c.next_scanline as usize * stride..].as_ptr();
@@ -173,4 +194,11 @@ pub(crate) fn encode(pixels: &[u8], width: u32, height: u32, channels: u8, quali
         }
     }
     out
+}
+
+/// Encodes 8-bit gray (`channels` 1) or RGB (3) pixels as a JPEG of the
+/// given quality (1–100), with optimized Huffman tables. Used for scanned
+/// pages (see `crate::scan`).
+pub(crate) fn encode(pixels: &[u8], width: u32, height: u32, channels: u8, quality: u8) -> Option<Vec<u8>> {
+    encode_with_profile(pixels, width, height, channels, quality, false)
 }

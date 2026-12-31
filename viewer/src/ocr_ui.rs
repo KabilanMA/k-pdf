@@ -185,6 +185,16 @@ impl OcrDialog {
         let dir = ocr::find_model(id, self.settings.custom_dir.as_deref())?;
         let spec = id.spec();
         for f in spec.files {
+            // Keep shared files (such as PP-OCRv6_det_small.onnx) when another
+            // installed model in the same folder still needs them.
+            let still_used = ModelId::ALL.into_iter().any(|other| {
+                other != id
+                    && other.spec().is_present_in(&dir)
+                    && other.spec().files.iter().any(|of| of.name == f.name)
+            });
+            if still_used {
+                continue;
+            }
             let path = dir.join(f.name);
             if path.is_file()
                 && let Err(e) = std::fs::remove_file(&path)

@@ -156,13 +156,19 @@ impl<'d> TextExtractor<'d> {
                 }
                 b"TJ" => {
                     if let Some(Object::Array(items)) = operands.first() {
+                        let vertical = gs.font.as_ref().is_some_and(|f| f.vertical);
                         for item in items {
                             match item {
                                 Object::String(s) => show_string(s, &gs, &mut tm, out),
                                 other => {
                                     let adj = other.as_f64().unwrap_or(0.0);
-                                    let tx = -adj / 1000.0 * gs.font_size * gs.h_scale;
-                                    tm = mul(&translate(tx, 0.0), &tm);
+                                    if vertical {
+                                        let ty = -adj / 1000.0 * gs.font_size;
+                                        tm = mul(&translate(0.0, ty), &tm);
+                                    } else {
+                                        let tx = -adj / 1000.0 * gs.font_size * gs.h_scale;
+                                        tm = mul(&translate(tx, 0.0), &tm);
+                                    }
                                 }
                             }
                         }
@@ -249,22 +255,42 @@ fn show_string(bytes: &[u8], gs: &GraphicsState, tm: &mut Matrix, out: &mut Text
     let Some(font) = &gs.font else { return };
     for (code, len) in font.codes(bytes) {
         let start = mul(tm, &gs.ctm);
-        let mut tx = font.width(code) * gs.font_size + gs.char_spacing;
-        // Word spacing applies to single-byte code 32 only (§9.3.3).
-        if code == 32 && len == 1 {
-            tx += gs.word_spacing;
-        }
-        *tm = mul(&translate(tx * gs.h_scale, 0.0), tm);
-        if let Some(text) = font.to_text(code) {
-            let end = mul(tm, &gs.ctm);
-            let size = (gs.font_size * start[2].hypot(start[3])).abs();
-            // Glyph box in text space: the advance horizontally, and a
-            // typical descender/ascender (−0.2…0.8 em) vertically.
-            let (bottom, top) = (gs.rise - 0.2 * gs.font_size, gs.rise + 0.8 * gs.font_size);
-            let corners = [(0.0, bottom), (tx * gs.h_scale, bottom), (0.0, top), (tx * gs.h_scale, top)]
-                .map(|(x, y)| (x * start[0] + y * start[2] + start[4], x * start[1] + y * start[3] + start[5]));
-            let rect = out.display_rect(&corners);
-            out.glyph(text, (start[4], start[5]), (end[4], end[5]), size, rect);
+        if font.vertical {
+            let (vx, vy, w1y) = font.vertical_metrics(code);
+            let mut ty = w1y * gs.font_size + gs.char_spacing;
+            if code == 32 && len == 1 {
+                ty += gs.word_spacing;
+            }
+            *tm = mul(&translate(0.0, ty), tm);
+            if let Some(text) = font.to_text(code) {
+                let end = mul(tm, &gs.ctm);
+                let size = (gs.font_size * start[0].hypot(start[1])).abs();
+                let w0 = font.width(code);
+                let (left, right) = (-vx * gs.font_size, (w0 - vx) * gs.font_size);
+                let (bottom, top) = (-vy * gs.font_size, (1.0 - vy) * gs.font_size);
+                let corners = [(left, bottom), (right, bottom), (left, top), (right, top)]
+                    .map(|(x, y)| (x * start[0] + y * start[2] + start[4], x * start[1] + y * start[3] + start[5]));
+                let rect = out.display_rect(&corners);
+                out.glyph(text, (start[4], start[5]), (end[4], end[5]), size, rect, true);
+            }
+        } else {
+            let mut tx = font.width(code) * gs.font_size + gs.char_spacing;
+            // Word spacing applies to single-byte code 32 only (§9.3.3).
+            if code == 32 && len == 1 {
+                tx += gs.word_spacing;
+            }
+            *tm = mul(&translate(tx * gs.h_scale, 0.0), tm);
+            if let Some(text) = font.to_text(code) {
+                let end = mul(tm, &gs.ctm);
+                let size = (gs.font_size * start[2].hypot(start[3])).abs();
+                // Glyph box in text space: the advance horizontally, and a
+                // typical descender/ascender (−0.2…0.8 em) vertically.
+                let (bottom, top) = (gs.rise - 0.2 * gs.font_size, gs.rise + 0.8 * gs.font_size);
+                let corners = [(0.0, bottom), (tx * gs.h_scale, bottom), (0.0, top), (tx * gs.h_scale, top)]
+                    .map(|(x, y)| (x * start[0] + y * start[2] + start[4], x * start[1] + y * start[3] + start[5]));
+                let rect = out.display_rect(&corners);
+                out.glyph(text, (start[4], start[5]), (end[4], end[5]), size, rect, false);
+            }
         }
     }
 }
@@ -306,9 +332,12 @@ struct TextSink {
     chars: Vec<TextChar>,
     /// Page space → display space.
     display: Matrix,
+    /// Start position of the previous glyph in page space.
+    last_start: Option<(f64, f64)>,
     /// End position of the previous glyph in page space.
     last_end: Option<(f64, f64)>,
     last_size: f64,
+    last_vertical: bool,
     /// Recently drawn glyphs: (text, x, y), to drop overstrikes.
     recent: Vec<(String, f64, f64)>,
 }
@@ -326,7 +355,7 @@ impl TextSink {
     }
 
     /// Adds a glyph drawn from `start` to `end` (page space).
-    fn glyph(&mut self, text: &str, start: (f64, f64), end: (f64, f64), size: f64, rect: Option<[f32; 4]>) {
+    fn glyph(&mut self, text: &str, start: (f64, f64), end: (f64, f64), size: f64, rect: Option<[f32; 4]>, vertical: bool) {
         let size = if size > 0.0 { size } else { 10.0 };
         let advance = (end.0 - start.0).hypot(end.1 - start.1);
 
@@ -345,23 +374,48 @@ impl TextSink {
         self.recent.push((text.to_string(), start.0, start.1));
 
         if let Some((lx, ly)) = self.last_end {
-            let line_tol = 0.5 * size.max(self.last_size);
-            if (start.1 - ly).abs() > line_tol {
+            let max_size = size.max(self.last_size);
+            if vertical != self.last_vertical {
                 self.newline();
-            } else if (start.0 - lx) > 0.15 * size || (lx - start.0) > 2.0 * size {
-                // A gap, or a jump backwards on the same baseline (e.g. a
-                // second column): separate with a space.
-                self.space();
+            } else if vertical {
+                let col_tol = 0.6 * max_size;
+                if (start.0 - lx).abs() > col_tol {
+                    self.newline();
+                } else if (ly - start.1) > 0.35 * size || (start.1 - ly) > 2.0 * size {
+                    self.space();
+                }
+            } else {
+                let line_tol = 0.5 * max_size;
+                if (start.1 - ly).abs() > line_tol {
+                    self.newline();
+                } else if let Some((psx, _)) = self.last_start
+                    && end.0 <= psx + 0.15 * size
+                {
+                    // Logical right-to-left glyph progression: next glyph sits to
+                    // the left of the previous glyph's start.
+                    let rtl_gap = psx - end.0;
+                    if rtl_gap > 0.15 * size {
+                        self.space();
+                    }
+                } else if (start.0 - lx) > 0.15 * size || (lx - start.0) > 2.0 * size {
+                    // A gap, or a jump backwards on the same baseline (e.g. a
+                    // second column): separate with a space.
+                    self.space();
+                }
             }
         }
         self.last_size = size;
+        self.last_vertical = vertical;
         self.push(text, rect);
+        self.last_start = Some(start);
         self.last_end = Some(end);
     }
 
     fn push(&mut self, s: &str, rect: Option<[f32; 4]>) {
-        // Drop control characters that ToUnicode maps sometimes produce.
+        // Drop control characters that ToUnicode maps sometimes produce, and
+        // canonicalize Arabic/Hebrew presentation forms (U+FB1D..=U+FEFC).
         let clean: String = s.chars().filter(|&c| !c.is_control() || c == '\t').collect();
+        let clean = crate::bidi::normalize_presentation_forms(&clean);
         if !clean.is_empty() {
             self.chars.push(TextChar { text: clean, rect });
         }
@@ -408,10 +462,10 @@ mod tests {
         let mut s = TextSink::default();
         for (i, c) in "Hi".chars().enumerate() {
             let x = i as f64 * 5.0;
-            s.glyph(&c.to_string(), (x, 100.0), (x + 5.0, 100.0), 10.0, None);
+            s.glyph(&c.to_string(), (x, 100.0), (x + 5.0, 100.0), 10.0, None, false);
         }
-        s.glyph("W", (13.0, 100.0), (18.0, 100.0), 10.0, None); // gap > 0.15em → space
-        s.glyph("N", (0.0, 88.0), (5.0, 88.0), 10.0, None); // next line
+        s.glyph("W", (13.0, 100.0), (18.0, 100.0), 10.0, None, false); // gap > 0.15em → space
+        s.glyph("N", (0.0, 88.0), (5.0, 88.0), 10.0, None, false); // next line
         assert_eq!(chars_to_string(&s.finish()), "Hi W\nN\n");
     }
 
@@ -419,10 +473,27 @@ mod tests {
     fn sink_drops_fake_bold_but_keeps_double_letters() {
         let mut s = TextSink::default();
         for dx in [0.0, 0.2, 0.4] {
-            s.glyph("报", (dx, 0.0), (dx + 10.0, 0.0), 10.0, None);
+            s.glyph("报", (dx, 0.0), (dx + 10.0, 0.0), 10.0, None, false);
         }
-        s.glyph("l", (10.0, 0.0), (13.0, 0.0), 10.0, None);
-        s.glyph("l", (13.0, 0.0), (16.0, 0.0), 10.0, None);
+        s.glyph("l", (10.0, 0.0), (13.0, 0.0), 10.0, None, false);
+        s.glyph("l", (13.0, 0.0), (16.0, 0.0), 10.0, None, false);
         assert_eq!(chars_to_string(&s.finish()), "报ll\n");
+    }
+
+    #[test]
+    fn sink_vertical_cjk_columns_and_rtl_words() {
+        // Two vertical CJK columns (right column x=200, left column x=180).
+        let mut s = TextSink::default();
+        s.glyph("東", (200.0, 700.0), (200.0, 688.0), 12.0, None, true);
+        s.glyph("京", (200.0, 688.0), (200.0, 676.0), 12.0, None, true);
+        s.glyph("都", (180.0, 700.0), (180.0, 688.0), 12.0, None, true);
+        assert_eq!(chars_to_string(&s.finish()), "東京\n都\n");
+
+        // Logical-order RTL words stepping leftward with a word gap.
+        let mut r = TextSink::default();
+        r.glyph("م", (200.0, 700.0), (206.0, 700.0), 12.0, None, false);
+        r.glyph("ر", (194.0, 700.0), (200.0, 700.0), 12.0, None, false);
+        r.glyph("ع", (180.0, 700.0), (186.0, 700.0), 12.0, None, false); // gap = 194 - 186 = 8 > 1.8
+        assert_eq!(chars_to_string(&r.finish()), "مر ع\n");
     }
 }

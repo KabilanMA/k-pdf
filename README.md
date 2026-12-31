@@ -115,10 +115,10 @@ Click any feature to see how it works in the [guide](https://kabilanma.github.io
 <br>
 
 - **Read** — smooth scrolling, page thumbnails, zoom, clickable links, and text you can select and copy across pages.
-- **Read aloud with natural neural voices** — click the speaker button in the toolbar (or press Ctrl+Shift+L) to listen to any PDF with expressive, natural-sounding neural voices running offline on your CPU (**Supertonic 2** 44.1 kHz studio with 10 female/male voices, or compact 60 MB **Piper VITS** voices — downloadable from **Voices…** with full metadata and SHA-256 verification). Choose **Content** mode to read only the real content of a document (automatically skipping running headers, footers, page and line numbers, floating diagram labels, captions, footnotes, numeric tables and references, while de-hyphenating and flowing sentences smoothly across columns and pages), or **Everything** mode to read every word as it appears. Start reading from any page, right-click anywhere on a page for **Read from here**, or select any text and click **Read** — with live sentence highlighting and automatic page turning.
+- **Read aloud with natural neural voices** — click the speaker button in the toolbar (or press Ctrl+Shift+L) to listen to any PDF with expressive, natural-sounding neural voices. Open **Voices…** to see an automatic **hardware scan** (CPU, RAM, GPU/VRAM, disk space) and compatibility rating for every model: built-in pure-Rust CPU voices (**Supertonic 2** 44.1 kHz studio with 10 voices, **Kokoro-82M v1.0** 24 kHz audiobook quality with 8 US/UK voices, and compact 63 MB **Piper VITS** voices — one-click SHA-256 verified downloads), plus one-click auto-managed GPU/CPU studio models (**Chatterbox**, **Orpheus 3B**, **F5-TTS**, and **Sesame CSM-1B** — automatically installed into an isolated environment, started when you press Play, and stopped when Read Aloud closes). Choose **Content** mode to read only the real prose of a document (automatically skipping running headers, footers, page and line numbers, all citation styles and superscript footnotes, spoken section numbers, tables, charts, figures, diagrams, code listings, display equations and references, while de-hyphenating and flowing sentences smoothly across columns and pages), or **Everything** mode to read every word as it appears. Start reading from any page, right-click anywhere on a page for **Read from here**, or select any text and click **Read** — with live sentence highlighting and automatic page turning.
 - **Work with several files in tabs** — open multiple PDFs at once (from the file chooser, by dropping them on the window, or from the command line) and switch between them in a horizontal browser-style tab bar. Drag tabs to reorder them, click **+** (or press Ctrl+T) for a new tab, middle-click or press Ctrl+W to close a tab, and press Ctrl+Shift+T to reopen one you closed. Background tabs load lazily when you switch to them, so opening many files uses no extra startup time or memory.
 - **Open password-protected PDFs** — k-pdf asks for the password (the eye button shows what you typed) and opens the file. Everything works as usual: read, search, edit, sign, print. Saving keeps the same password, so the file stays protected. Files that are only protected against changes open without asking.
-- **Find words** — Ctrl+F searches the whole document and highlights every match; Enter goes to the next. It also finds words in scanned pages, photos and pictures, which k-pdf reads with built-in text recognition (OCR), even when a page was scanned crooked, sideways or upside down. On scanned pages you can then select and copy the text too. Open **OCR models…** in the ⋯ menu to pick or download a model (including multilingual **PP-OCRv6 Mobile** for 49–50 languages) or choose a custom model folder.
+- **Find words (including RTL, CJK, and multilingual scans)** — Ctrl+F searches the whole document and highlights every match; Enter goes to the next. Supports right-to-left scripts (Arabic, Hebrew, Persian, Urdu — normalizing presentation forms, diacritics, and Alef variants), Chinese, Japanese, and Korean (including wrapped lines and vertical CJK columns), and finds words in scanned pages, photos, and pictures with built-in OCR. Open **OCR models…** in the ⋯ menu to pick or download pure-Rust models for Latin (`ocrs`), **Chinese & Japanese** (`PP-OCRv6 Mobile Tiny/Small`), **Korean** (`PP-OCRv5`), **Arabic/Persian/Urdu** (`PP-OCRv3` RTL), **Cyrillic / East Slavic** (`PP-OCRv5`), and **Devanagari / Hindi** (`PP-OCRv3`), or choose a custom model folder.
 - **Pick up where you left off** — a file opens at the page and spot where you stopped reading it last time, even after closing k-pdf.
 - **Jump between sections** — the sidebar lists a document's headings and subheadings and highlights the one you're reading. Long documents open on it, short ones on the page thumbnails; one click switches.
 - **Edit text** — click any paragraph and type. The text keeps its font, size and color, and you can change those as in a word processor.
@@ -134,7 +134,7 @@ Click any feature to see how it works in the [guide](https://kabilanma.github.io
 - **Redact** — black out text, images or areas for good. Select some text and click **Redact** to mark it, or drag over any area. The text under the box is removed from the file, not just covered.
 - **Present** — show the pages as full-screen slides with smooth fades between them, plus a presenter view with the next slide, your comments as speaker notes, and a timer. With two screens, the slides go on one and the presenter view on your main screen; you can switch them.
 - **Print** — choose the printer, copies, which pages (all, the current one, a range like "1-3, 5", odd or even, in reverse), two-sided printing, several pages per sheet, scaling, paper size, black and white, and whether comments are printed, with a preview of each sheet. Unsaved changes are printed.
-- **Compress** — make files smaller without losing any quality.
+- **Compress** — make files smaller losslessly (merging duplicates, recompressing streams, optimizing JPEGs), or shrink photos and raster images with a choice of quality (**High** 300 DPI, **Medium** 150 DPI, **Low** 96 DPI, or **Custom** DPI & JPEG quality) while keeping text, vectors, masks, links and forms razor-sharp.
 - **Undo and redo** everything, and save when you're ready.
 - **Dark pages for reading** — the moon button turns pages dark: light text on a soft dark gray, with diagrams and colors kept recognizable (a light-blue box becomes a dark-blue one). Photos keep their real colors.
 - **Light and dark themes** that follow your system.
@@ -203,7 +203,8 @@ k-pdf comes with **k-pdf-cli** for scripts and batch jobs: merge, reorder, crop,
 k-pdf-cli merge   combined.pdf a.pdf b.pdf
 k-pdf-cli redact  in.pdf out.pdf --text "Jane Doe"
 k-pdf-cli compress in.pdf smaller.pdf
-k-pdf-cli compress in.pdf smallest.pdf --best           # tries harder: smaller, slower
+k-pdf-cli compress in.pdf smallest.pdf --best           # lossless, tries harder
+k-pdf-cli compress in.pdf shared.pdf --quality medium   # shrink images (high, medium, low, or --dpi / --jpeg-quality)
 k-pdf-cli images  album.pdf photo1.jpg drawing.png
 k-pdf-cli scan    receipts.pdf photo1.jpg photo2.jpg --mode bw
 k-pdf-cli scan    clean-notes.pdf notes.pdf --handwriting
@@ -445,7 +446,7 @@ Planned work, roughly in order. Ideas and requests are welcome in the [issues](.
 
 **Next up**
 - [x] Show JPEG 2000 and JBIG2 images, common in scanned documents
-- [ ] Make files much smaller by shrinking images, with a choice of quality
+- [x] Make files much smaller by shrinking images, with a choice of quality
 - [ ] Make scanned PDFs searchable in any app, by saving the recognized text into the file
 - [ ] More ways to mark up: underline, strikethrough, freehand drawing, shapes and arrows, text boxes and stamps
 - [ ] Two pages side by side, and one page at a time
@@ -453,9 +454,10 @@ Planned work, roughly in order. Ideas and requests are welcome in the [issues](.
 **Reading**
 - [x] Several documents open at once, in tabs
 - [x] Selecting text across pages
-- [ ] Right-to-left and Chinese, Japanese and Korean text, and finding words in scans in more languages
-- [ ] Screen reader support and reading aloud
-- [ ] More accurate colors (color profiles and smooth gradients)
+- [x] Reading aloud with natural neural voices (Content mode, Kokoro-82M / Supertonic 2 / Piper / Chatterbox / Orpheus / F5-TTS / CSM-1B, hardware scan & auto-setup)
+- [ ] Screen reader support
+- [x] Right-to-left and Chinese, Japanese and Korean text, and finding words in scans in more languages
+- [x] More accurate colors (color profiles and smooth gradients)
 
 **Editing**
 - [ ] Watermarks, headers and footers, and page numbers

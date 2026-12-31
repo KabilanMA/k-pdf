@@ -89,5 +89,60 @@
       }, { rootMargin: "-80px 0px -70% 0px" });
       document.querySelectorAll(".guide section[id]").forEach(function (s) { observer.observe(s); });
     }
+
+    // Live filter for guide TOC (matches both link labels and section content).
+    var filter = toc.querySelector(".toc-filter");
+    var empty = toc.querySelector(".toc-empty");
+    if (filter) {
+      var groups = toc.querySelectorAll(".toc-group");
+      var haystack = {};
+      Object.keys(links).forEach(function (id) {
+        var sec = document.getElementById(id);
+        haystack[id] = (links[id].textContent + " " + (sec ? sec.textContent : "")).toLowerCase();
+      });
+      filter.addEventListener("input", function () {
+        var q = filter.value.trim().toLowerCase();
+        var any = false;
+        groups.forEach(function (g) {
+          var visible = 0;
+          g.querySelectorAll("a[href^='#']").forEach(function (a) {
+            var id = a.getAttribute("href").slice(1);
+            var show = !q || (haystack[id] && haystack[id].indexOf(q) !== -1);
+            a.hidden = !show;
+            if (show) visible++;
+          });
+          g.hidden = visible === 0;
+          if (visible > 0) any = true;
+        });
+        if (empty) empty.hidden = any;
+      });
+    }
+  }
+
+  // One-click Copy button on code blocks in the guide.
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    document.querySelectorAll(".guide pre").forEach(function (pre) {
+      var wrap = document.createElement("div");
+      wrap.className = "code-wrap";
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "copy-btn";
+      btn.textContent = "Copy";
+      btn.setAttribute("aria-label", "Copy command to clipboard");
+      btn.addEventListener("click", function () {
+        var text = pre.textContent.trim();
+        navigator.clipboard.writeText(text).then(function () {
+          btn.textContent = "Copied";
+          btn.classList.add("copied");
+          setTimeout(function () {
+            btn.textContent = "Copy";
+            btn.classList.remove("copied");
+          }, 1500);
+        });
+      });
+      wrap.appendChild(btn);
+    });
   }
 })();

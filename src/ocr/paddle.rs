@@ -1,9 +1,11 @@
-//! Pure-Rust PaddleOCR PP-OCRv6 inference engine running on `rten`.
+//! Pure-Rust PaddleOCR (PP-OCRv3 / v5 / v6) inference engine running on `rten`.
 //!
-//! Runs RapidOCR/PaddleOCR PP-OCRv6 ONNX models (`det` + `rec`) directly via
-//! `rten::Model` with zero external C++ runtimes. The character dictionary is
-//! read straight from the recognition `.onnx` file's protobuf
-//! `metadata_props["character"]` entry.
+//! Runs RapidOCR/PaddleOCR ONNX models (`det` + `rec`) directly via
+//! `rten::Model` with zero external C++ runtimes. Supports both embedded ONNX
+//! `metadata_props["character"]` dictionaries (PP-OCRv6) and external UTF-8
+//! `dict.txt` files (PP-OCRv3/v5 language packs for Korean, Arabic, Cyrillic,
+//! and Devanagari), as well as right-to-left (Arabic/Persian/Urdu) and
+//! vertical CJK text layout.
 
 use std::path::Path;
 
@@ -22,8 +24,9 @@ const DET_THRESH: f32 = 0.3;
 const DET_BOX_THRESH: f32 = 0.5;
 /// DBNet unclip ratio (expands shrunk text kernel back to full glyph bounds).
 const DET_UNCLIP_RATIO: f32 = 1.6;
-/// Fixed input height for PP-OCRv6 recognition models.
-const REC_HEIGHT: usize = 48;
+/// Default input height for PaddleOCR recognition models (overridden if the
+/// ONNX input shape declares a different fixed height).
+const DEFAULT_REC_HEIGHT: usize = 48;
 /// Maximum recognition crop width to bound memory.
 const REC_MAX_WIDTH: usize = 2048;
 /// Minimum average CTC confidence to keep a recognized line.
@@ -35,6 +38,11 @@ pub struct PaddleOcr {
     /// Character dictionary: class index `0` is CTC blank, `1..=dict.len()`
     /// map to `dict[idx - 1]`, and `dict.len() + 1` (if present) is `" "`.
     dict: Vec<String>,
+    /// Input image height expected by `rec` (typically 48, or 32 for legacy models).
+    rec_height: usize,
+    /// True for right-to-left scripts (Arabic, Persian, Urdu) whose CTC output
+    /// runs visually left-to-right and must be reordered to logical RTL order.
+    rtl: bool,
 }
 
 fn failed(e: impl std::fmt::Display) -> Error {
@@ -42,14 +50,35 @@ fn failed(e: impl std::fmt::Display) -> Error {
 }
 
 impl PaddleOcr {
-    /// Loads a PP-OCRv6 detection and recognition ONNX pair from disk.
-    pub fn load(det_path: &Path, rec_path: &Path) -> Result<PaddleOcr> {
+    /// Loads a PaddleOCR detection and recognition ONNX pair from disk, with an
+    /// optional external UTF-8 `dict_path` (one character per line; if `None`,
+    /// the dictionary is read from the ONNX model's embedded `character`
+    /// metadata) and `rtl` flag for right-to-left scripts.
+    pub fn load_with_dict(det_path: &Path, rec_path: &Path, dict_path: Option<&Path>, rtl: bool) -> Result<PaddleOcr> {
         let det = rten::Model::load_file(det_path).map_err(|e| failed(format!("{}: {e}", det_path.display())))?;
         let rec = rten::Model::load_file(rec_path).map_err(|e| failed(format!("{}: {e}", rec_path.display())))?;
-        let rec_bytes = std::fs::read(rec_path).map_err(|e| failed(format!("{}: {e}", rec_path.display())))?;
-        let dict = extract_onnx_character_dict(&rec_bytes)
-            .ok_or_else(|| failed(format!("{}: missing embedded 'character' dictionary metadata", rec_path.display())))?;
-        Ok(PaddleOcr { det, rec, dict })
+        let dict = if let Some(path) = dict_path {
+            let text = std::fs::read_to_string(path).map_err(|e| failed(format!("{}: {e}", path.display())))?;
+            parse_dict_txt(&text)
+        } else {
+            let rec_bytes = std::fs::read(rec_path).map_err(|e| failed(format!("{}: {e}", rec_path.display())))?;
+            extract_onnx_character_dict(&rec_bytes)
+                .ok_or_else(|| failed(format!("{}: missing embedded 'character' dictionary metadata", rec_path.display())))?
+        };
+        if dict.is_empty() {
+            return Err(failed(format!("{}: character dictionary is empty", rec_path.display())));
+        }
+        let rec_height = rec
+            .input_ids()
+            .first()
+            .and_then(|&id| rec.node_info(id))
+            .and_then(|info| info.shape())
+            .and_then(|shape| match shape.get(2) {
+                Some(rten::Dimension::Fixed(h)) if (16..=128).contains(h) => Some(*h),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_REC_HEIGHT);
+        Ok(PaddleOcr { det, rec, dict, rec_height, rtl })
     }
 
     /// Reads text in an RGB image, returning positioned characters in pixel
@@ -63,7 +92,7 @@ impl PaddleOcr {
         if boxes.is_empty() {
             return Ok(Vec::new());
         }
-        sort_boxes(&mut boxes);
+        sort_boxes(&mut boxes, self.rtl);
 
         let mut out = Vec::new();
         for rect in boxes {
@@ -199,12 +228,13 @@ impl PaddleOcr {
         if box_h < 2.0 || box_w < 2.0 {
             return Ok(Vec::new());
         }
-        let rec_w = ((REC_HEIGHT as f32 * box_w / box_h).round() as usize).clamp(16, REC_MAX_WIDTH);
-        let plane = REC_HEIGHT * rec_w;
+        let rec_h = self.rec_height;
+        let rec_w = ((rec_h as f32 * box_w / box_h).round() as usize).clamp(16, REC_MAX_WIDTH);
+        let plane = rec_h * rec_w;
         let mut data = vec![0.0f32; 3 * plane];
 
-        for y in 0..REC_HEIGHT {
-            let v = (y as f32 + 0.5) / REC_HEIGHT as f32 - 0.5;
+        for y in 0..rec_h {
+            let v = (y as f32 + 0.5) / rec_h as f32 - 0.5;
             for x in 0..rec_w {
                 let u = (x as f32 + 0.5) / rec_w as f32 - 0.5;
                 let sx = center.0 + u * box_w * right_axis.0 + v * box_h * down_axis.0;
@@ -218,7 +248,7 @@ impl PaddleOcr {
             }
         }
 
-        let input = NdTensor::from_data([1, 3, REC_HEIGHT, rec_w], data);
+        let input = NdTensor::from_data([1, 3, rec_h, rec_w], data);
         let output = self.rec.run_one(input.into(), None).map_err(failed)?;
         let probs: NdTensor<f32, 3> = output.try_into().map_err(failed)?;
         let [_, steps, classes] = probs.shape();
@@ -294,8 +324,16 @@ impl PaddleOcr {
             });
             out.push(TextChar { text: ch, rect: Some(bbox) });
         }
+        if self.rtl {
+            crate::bidi::reorder_visual_ltr_to_logical_rtl(&mut out);
+        }
         Ok(out)
     }
+}
+
+/// Parses an external PaddleOCR UTF-8 `dict.txt` (one character per line).
+pub(crate) fn parse_dict_txt(text: &str) -> Vec<String> {
+    text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect()
 }
 
 struct BoxAxes {
@@ -330,18 +368,46 @@ fn oriented_axes(rect: &RotatedRect) -> BoxAxes {
     BoxAxes { center: (c.x, c.y), right, down, width, height }
 }
 
-/// Sorts detected text boxes into reading order: top-to-bottom by line, then
-/// left-to-right within the same line.
-fn sort_boxes(boxes: &mut [RotatedRect]) {
+/// Sorts detected text boxes into reading order:
+/// - Vertical pages (majority tall narrow boxes): columns right-to-left,
+///   then top-to-bottom within the same column.
+/// - Horizontal pages: top-to-bottom by line, then right-to-left when `rtl`
+///   is set or left-to-right otherwise.
+fn sort_boxes(boxes: &mut [RotatedRect], rtl: bool) {
+    let vert_count = boxes
+        .iter()
+        .filter(|r| {
+            let b = r.bounding_rect();
+            b.height() > b.width() * 1.5
+        })
+        .count();
+    let predominantly_vertical = vert_count * 2 > boxes.len();
+
     boxes.sort_by(|a, b| {
         let (ab, bb) = (a.bounding_rect(), b.bounding_rect());
-        let cy_a = (ab.top() + ab.bottom()) * 0.5;
-        let cy_b = (bb.top() + bb.bottom()) * 0.5;
-        let tol = ab.height().min(bb.height()) * 0.5;
-        if (cy_a - cy_b).abs() <= tol {
-            ab.left().total_cmp(&bb.left())
+        if predominantly_vertical {
+            let cx_a = (ab.left() + ab.right()) * 0.5;
+            let cx_b = (bb.left() + bb.right()) * 0.5;
+            let tol = ab.width().min(bb.width()) * 0.5;
+            if (cx_a - cx_b).abs() <= tol {
+                ab.top().total_cmp(&bb.top())
+            } else {
+                // Right-to-left column order for traditional vertical CJK.
+                cx_b.total_cmp(&cx_a)
+            }
         } else {
-            cy_a.total_cmp(&cy_b)
+            let cy_a = (ab.top() + ab.bottom()) * 0.5;
+            let cy_b = (bb.top() + bb.bottom()) * 0.5;
+            let tol = ab.height().min(bb.height()) * 0.5;
+            if (cy_a - cy_b).abs() <= tol {
+                if rtl {
+                    bb.right().total_cmp(&ab.right())
+                } else {
+                    ab.left().total_cmp(&bb.left())
+                }
+            } else {
+                cy_a.total_cmp(&cy_b)
+            }
         }
     });
 }
@@ -481,5 +547,11 @@ mod tests {
             extract_onnx_character_dict(&proto),
             Some(vec!["a".into(), "b".into(), "中".into()])
         );
+    }
+
+    #[test]
+    fn parses_external_dict_preserving_space_entries() {
+        let dict = parse_dict_txt(" \r\n!\r\nअ\nआ\n");
+        assert_eq!(dict, vec![" ", "!", "अ", "आ"]);
     }
 }

@@ -29,7 +29,11 @@
 //! can at least tell why.
 
 #[cfg(feature = "compress")]
+mod image;
+#[cfg(feature = "compress")]
 pub(crate) mod jpeg;
+
+pub use image::ImageQuality;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
@@ -65,16 +69,20 @@ pub struct CompressOptions {
     pub brotli: bool,
     /// How hard to try. [`Effort::Fast`] by default.
     pub effort: Effort,
+    /// How images are compressed: [`ImageQuality::Lossless`] by default, or
+    /// downsampled & re-encoded (`High`, `Medium`, `Low`, `Custom`) for much
+    /// smaller files.
+    pub images: ImageQuality,
 }
 
 impl Default for CompressOptions {
     fn default() -> Self {
-        CompressOptions { jpeg: true, brotli: false, effort: Effort::Fast }
+        CompressOptions { jpeg: true, brotli: false, effort: Effort::Fast, images: ImageQuality::Lossless }
     }
 }
 
 impl CompressOptions {
-    /// The smallest result, however long it takes.
+    /// The smallest lossless result, however long it takes.
     pub fn best() -> Self {
         CompressOptions { effort: Effort::Best, ..Self::default() }
     }
@@ -85,8 +93,10 @@ impl CompressOptions {
 pub struct CompressReport {
     /// Streams made smaller (of every kind).
     pub streams: usize,
-    /// JPEG images among them.
+    /// JPEG images optimized losslessly among them.
     pub jpegs: usize,
+    /// Images shrunk / re-encoded with a lossy quality preset among them.
+    pub images_shrunk: usize,
     /// Streams now using Brotli (only with [`CompressOptions::brotli`]).
     pub brotli_streams: usize,
     /// Duplicate objects merged away.
@@ -131,17 +141,21 @@ fn compress_document(doc: &Document, options: &CompressOptions, out: impl Write)
             if is_file_structure(&obj) {
                 continue;
             }
-            if let Object::Stream(s) = &obj
-                && let Some(job) = prepare(doc, *num, s)
+            objects.insert(*num, (r, obj));
+        }
+        let placements = (!options.images.is_lossless()).then(|| image::collect_image_placements(doc, &objects));
+        for (&num, (_, obj)) in &objects {
+            if let Object::Stream(s) = obj
+                && let Some(job) = prepare(doc, num, s, placements.as_ref())
             {
                 jobs.push(job);
             }
-            objects.insert(*num, (r, obj));
         }
     }
     for (num, (new, how)) in recompress_all(jobs, options) {
         report.streams += 1;
         report.jpegs += (how == How::Jpeg) as usize;
+        report.images_shrunk += (how == How::ImageShrunk) as usize;
         report.brotli_streams += (how == How::Brotli) as usize;
         recompressed.insert(num);
         if let Some(entry) = objects.get_mut(&num) {
@@ -247,12 +261,13 @@ fn brotli_max(data: &[u8]) -> Vec<u8> {
 enum How {
     Deflate,
     Jpeg,
+    ImageShrunk,
     Brotli,
     Other,
 }
 
 /// Every object of the document, by number.
-type Objects = crate::hash::HashMap<u32, (ObjRef, Object)>;
+pub(crate) type Objects = crate::hash::HashMap<u32, (ObjRef, Object)>;
 
 /// A stream to re-encode, with what its encoding needs from the document
 /// resolved, so the work can run on other threads.
@@ -265,9 +280,16 @@ struct Job {
     codec_parms: Option<Object>,
     /// Image layout for PNG prediction: (colors, bits per component, width, height).
     image: Option<(usize, usize, usize, usize)>,
+    /// Downsampling / quality re-encoding info when `options.images` is lossy.
+    shrink: Option<image::ShrinkInfo>,
 }
 
-fn prepare(doc: &Document, num: u32, s: &Stream) -> Option<Job> {
+fn prepare(
+    doc: &Document,
+    num: u32,
+    s: &Stream,
+    placements: Option<&image::ImagePlacements>,
+) -> Option<Job> {
     let dict = &s.dict;
     // XMP metadata stays readable as it is (PDF/A requires that); external
     // stream data (`/F`) isn't in the file.
@@ -284,7 +306,15 @@ fn prepare(doc: &Document, num: u32, s: &Stream) -> Option<Job> {
             filters.set(key.to_vec(), v);
         }
     }
-    Some(Job { num, stream: s.clone(), filters, codec_parms: codec_parms(doc, dict), image: image_layout(doc, dict) })
+    let shrink = placements.and_then(|p| image::prepare_shrink(doc, num, dict, p));
+    Some(Job {
+        num,
+        stream: s.clone(),
+        filters,
+        codec_parms: codec_parms(doc, dict),
+        image: image_layout(doc, dict),
+        shrink,
+    })
 }
 
 
@@ -358,15 +388,32 @@ fn recompress(
 
     match decoded.remaining_filter {
         // Image codecs: keep the codec, drop any wrappers around it, and
-        // optimize JPEGs.
+        // optimize JPEGs (or shrink/re-encode if a lossy quality preset is chosen).
         Some(codec) => {
             let parms = job.codec_parms.clone();
             if options.jpeg
                 && options.effort == Effort::Best
+                && options.images.is_lossless()
                 && (codec == b"DCTDecode" || codec == b"DCT")
                 && let Some(jpeg) = jpeg::optimize(&decoded.data)
             {
                 consider(make(jpeg, Some(b"DCTDecode"), parms.clone()), How::Jpeg);
+            }
+            if !options.images.is_lossless()
+                && let Some(shrink) = &job.shrink
+            {
+                let mut deflate = |data: &[u8]| zlib(c, scratch, data);
+                if let Some(shrunk) = image::shrink_stream(
+                    &base,
+                    shrink,
+                    &decoded.data,
+                    Some(&codec),
+                    options.images,
+                    options.effort == Effort::Best,
+                    &mut deflate,
+                ) {
+                    consider(shrunk, How::ImageShrunk);
+                }
             }
             consider(make(decoded.data, Some(&codec), parms), How::Other);
         }
@@ -380,6 +427,20 @@ fn recompress(
             }
             if options.brotli {
                 consider(make(brotli_max(&data), Some(b"BrotliDecode"), None), How::Brotli);
+            }
+            if !options.images.is_lossless()
+                && let Some(shrink) = &job.shrink
+                && let Some(shrunk) = image::shrink_stream(
+                    &base,
+                    shrink,
+                    &data,
+                    None,
+                    options.images,
+                    options.effort == Effort::Best,
+                    &mut deflate,
+                )
+            {
+                consider(shrunk, How::ImageShrunk);
             }
             if data.len() < 64 {
                 consider(make(data, None, None), How::Other);
@@ -425,7 +486,7 @@ fn image_layout(doc: &Document, dict: &Dictionary) -> Option<(usize, usize, usiz
 /// Image samples with PNG row prediction (each row's best filter, as PNG
 /// encoders choose it), and the matching `DecodeParms`. `None` if the
 /// samples don't match the layout.
-fn png_predict((colors, bpc, width, height): (usize, usize, usize, usize), data: &[u8]) -> Option<(Vec<u8>, Object)> {
+pub(crate) fn png_predict((colors, bpc, width, height): (usize, usize, usize, usize), data: &[u8]) -> Option<(Vec<u8>, Object)> {
     let row_len = (colors * bpc * width).div_ceil(8);
     if row_len * height != data.len() || height < 2 {
         return None;

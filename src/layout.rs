@@ -28,6 +28,9 @@ impl BBox {
     fn new([left, top, right, bottom]: [f32; 4]) -> Self {
         BBox { left, top, right, bottom }
     }
+    fn width(&self) -> f32 {
+        self.right - self.left
+    }
     fn height(&self) -> f32 {
         self.bottom - self.top
     }
@@ -45,15 +48,17 @@ impl BBox {
     }
 }
 
-/// A run of characters on one line with no large gap inside.
+/// A run of characters on one line (or one vertical CJK column) with no large gap inside.
 struct Segment {
     chars: Vec<TextChar>,
     bbox: BBox,
+    vertical: bool,
 }
 
 struct Block {
     segments: Vec<Segment>,
     bbox: BBox,
+    vertical: bool,
 }
 
 impl Block {
@@ -89,28 +94,39 @@ pub fn reading_order(chars: &[TextChar]) -> Vec<TextChar> {
 }
 
 /// Splits the extracted lines into segments at line breaks, wide gaps and
-/// jumps back to the left.
+/// jumps back to the left (while keeping logical RTL leftward runs and
+/// vertical CJK downward columns intact, and reordering visual-order RTL
+/// lines into logical reading order).
 fn segments(chars: &[TextChar]) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut current: Vec<TextChar> = Vec::new();
     let mut bbox: Option<BBox> = None;
     let mut prev: Option<BBox> = None;
+    let mut h_steps = 0usize;
+    let mut v_steps = 0usize;
 
-    let mut finish = |current: &mut Vec<TextChar>, bbox: &mut Option<BBox>| {
+    let mut finish = |current: &mut Vec<TextChar>, bbox: &mut Option<BBox>, h_steps: &mut usize, v_steps: &mut usize| {
         // Inserted spaces at the ends belong to neither neighbour.
         while current.last().is_some_and(|c| c.rect.is_none()) {
             current.pop();
         }
         if let Some(b) = bbox.take() {
-            out.push(Segment { chars: std::mem::take(current), bbox: b });
+            let vertical = *v_steps > *h_steps;
+            let mut seg_chars = std::mem::take(current);
+            if !vertical {
+                crate::bidi::reorder_visual_rtl_segment(&mut seg_chars);
+            }
+            out.push(Segment { chars: seg_chars, bbox: b, vertical });
         }
         current.clear();
+        *h_steps = 0;
+        *v_steps = 0;
     };
 
     for c in chars {
         let Some(r) = c.rect.map(BBox::new) else {
             if c.text == "\n" {
-                finish(&mut current, &mut bbox);
+                finish(&mut current, &mut bbox, &mut h_steps, &mut v_steps);
                 prev = None;
             } else if bbox.is_some() {
                 current.push(c.clone());
@@ -119,9 +135,34 @@ fn segments(chars: &[TextChar]) -> Vec<Segment> {
         };
         if let Some(p) = prev {
             let h = p.height().max(r.height()).max(1.0);
-            let gap = r.left - p.right;
-            if gap > SPLIT_GAP * h || r.left < p.left - 0.5 * h {
-                finish(&mut current, &mut bbox);
+            let w = p.width().max(r.width()).max(1.0);
+            let min_h = p.height().min(r.height()).max(1.0);
+            let min_w = p.width().min(r.width()).max(1.0);
+
+            let same_row = p.y_overlap(&r) > 0.5 * min_h;
+            let same_col = p.x_overlap(&r) > 0.3 * min_w;
+
+            let ltr_gap = r.left - p.right;
+            let rtl_gap = p.left - r.right;
+            let down_gap = r.top - p.bottom;
+
+            let is_ltr = ltr_gap <= SPLIT_GAP * h && r.left >= p.left - 0.5 * h && (same_row || !same_col);
+            let is_rtl = same_row && r.left < p.left && rtl_gap >= -0.5 * h && rtl_gap <= SPLIT_GAP * h;
+            let is_vert = same_col && !same_row && r.top > p.top && down_gap >= -0.5 * w && down_gap <= SPLIT_GAP * w;
+
+            let keep = if v_steps > 0 {
+                is_vert
+            } else if h_steps > 0 {
+                is_ltr || is_rtl
+            } else {
+                is_ltr || is_rtl || is_vert
+            };
+            if !keep {
+                finish(&mut current, &mut bbox, &mut h_steps, &mut v_steps);
+            } else if is_vert && !is_ltr && !is_rtl {
+                v_steps += 1;
+            } else {
+                h_steps += 1;
             }
         }
         current.push(c.clone());
@@ -131,40 +172,78 @@ fn segments(chars: &[TextChar]) -> Vec<Segment> {
         }
         prev = Some(r);
     }
-    finish(&mut current, &mut bbox);
+    finish(&mut current, &mut bbox, &mut h_steps, &mut v_steps);
     out
 }
 
-/// Groups segments into blocks: a segment continues a block when it sits
-/// just below the block's last line and overlaps it horizontally.
+/// Groups segments into blocks: a horizontal segment continues a block when it
+/// sits just below the block's last line and overlaps it horizontally.
+/// Vertical columns stay separate blocks so [`order`] can sort them right-to-left.
 fn blocks(segments: Vec<Segment>) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     for seg in segments {
         let s = seg.bbox;
-        let target = blocks.iter().rposition(|b| {
-            let last = b.segments.last().map_or(b.bbox, |l| l.bbox);
-            let h = last.height().max(s.height()).max(1.0);
-            let below = s.top >= last.top + 0.5 * last.height().min(s.height());
-            let close = s.top - last.bottom <= h;
-            below && close && s.x_overlap(&last) > 0.0
-        });
+        let target = if seg.vertical {
+            blocks.iter().rposition(|b| {
+                if !b.vertical {
+                    return false;
+                }
+                let last = b.segments.last().map_or(b.bbox, |l| l.bbox);
+                let w = last.width().max(s.width()).max(1.0);
+                s.top >= last.bottom - 0.5 * w && s.top - last.bottom <= 1.5 * w && s.x_overlap(&last) > 0.3 * last.width().min(s.width())
+            })
+        } else {
+            blocks.iter().rposition(|b| {
+                if b.vertical {
+                    return false;
+                }
+                let last = b.segments.last().map_or(b.bbox, |l| l.bbox);
+                let h = last.height().max(s.height()).max(1.0);
+                let below = s.top >= last.top + 0.5 * last.height().min(s.height());
+                let close = s.top - last.bottom <= h;
+                below && close && s.x_overlap(&last) > 0.0
+            })
+        };
         match target {
             Some(i) => {
                 blocks[i].bbox.union(s);
                 blocks[i].segments.push(seg);
             }
-            None => blocks.push(Block { bbox: s, segments: vec![seg] }),
+            None => {
+                let vertical = seg.vertical;
+                blocks.push(Block { bbox: s, segments: vec![seg], vertical });
+            }
         }
     }
     blocks
 }
 
 /// Reading order of the blocks. A block comes after any block above it in
-/// the same column and after any block to its left on the same rows; ties
-/// keep the content-stream order. Line and page numbers go last.
+/// the same column and after any block to its left (or to its right on RTL
+/// and vertical CJK pages) on the same rows; ties keep content-stream order.
+/// Line and page numbers go last.
 fn order(blocks: &[Block]) -> Vec<usize> {
     let n = blocks.len();
     let numbering: Vec<bool> = blocks.iter().map(Block::is_numbering).collect();
+    let (mut vert_chars, mut horiz_chars, mut rtl_chars, mut ltr_chars) = (0usize, 0usize, 0usize, 0usize);
+    for (b, &num) in blocks.iter().zip(&numbering) {
+        if num {
+            continue;
+        }
+        for seg in &b.segments {
+            let count = seg.chars.iter().filter(|c| c.rect.is_some()).count();
+            if seg.vertical {
+                vert_chars += count;
+            } else {
+                horiz_chars += count;
+            }
+            let (r, l) = crate::bidi::count_direction_chars(&seg.chars);
+            rtl_chars += r;
+            ltr_chars += l;
+        }
+    }
+    let rtl_columns = vert_chars > horiz_chars || (rtl_chars > 0 && rtl_chars >= ltr_chars);
+
     let tol = 2.0;
     // before[b] = blocks that must come before b.
     let mut before: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -178,8 +257,12 @@ fn order(blocks: &[Block]) -> Vec<usize> {
             }
             let (a_box, b_box) = (ba.bbox, bb.bbox);
             let above = a_box.x_overlap(&b_box) > 0.0 && a_box.bottom <= b_box.top + tol;
-            let left_of = a_box.right <= b_box.left + tol && a_box.y_overlap(&b_box) > 0.0;
-            if above || left_of {
+            let side_before = if rtl_columns {
+                a_box.left >= b_box.right - tol && a_box.y_overlap(&b_box) > 0.0
+            } else {
+                a_box.right <= b_box.left + tol && a_box.y_overlap(&b_box) > 0.0
+            };
+            if above || side_before {
                 before[b].push(a);
             }
         }
@@ -262,5 +345,34 @@ mod tests {
         newline(&mut c);
         line(&mut c, "that goes on", 50.0, 92.0);
         assert_eq!(text(&reading_order(&c)), text(&c));
+    }
+
+    #[test]
+    fn rtl_columns_and_visual_arabic_lines_are_ordered_right_to_left() {
+        let mut c = Vec::new();
+        // Two Arabic columns drawn visual-LTR: left column at x=50, right column at x=300.
+        // Visual "بأ" at right col → logical "أب"; visual "دج" at left col → logical "جد".
+        line(&mut c, "دج", 50.0, 100.0);
+        c.push(TextChar { text: " ".into(), rect: None });
+        line(&mut c, "بأ", 300.0, 100.0);
+        newline(&mut c);
+        assert_eq!(text(&reading_order(&c)), "أب\nجد");
+    }
+
+    #[test]
+    fn vertical_cjk_columns_are_ordered_right_to_left() {
+        let mut c = Vec::new();
+        // Left column (second in reading order): x=100, y=50..90
+        for (i, ch) in "世界".chars().enumerate() {
+            let y = 50.0 + i as f32 * 14.0;
+            c.push(TextChar { text: ch.into(), rect: Some([100.0, y, 112.0, y + 12.0]) });
+        }
+        newline(&mut c);
+        // Right column (first in reading order): x=200, y=50..90
+        for (i, ch) in "你好".chars().enumerate() {
+            let y = 50.0 + i as f32 * 14.0;
+            c.push(TextChar { text: ch.into(), rect: Some([200.0, y, 212.0, y + 12.0]) });
+        }
+        assert_eq!(text(&reading_order(&c)), "你好\n世界");
     }
 }
