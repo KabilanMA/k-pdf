@@ -115,6 +115,7 @@ Click any feature to see how it works in the [guide](https://kabilanma.github.io
 <br>
 
 - **Read** — smooth scrolling, page thumbnails, zoom, clickable links, and text you can select and copy across pages.
+- **Read aloud with natural neural voices** — click the speaker button in the toolbar (or press Ctrl+Shift+L) to listen to any PDF with expressive, natural-sounding neural voices running offline on your CPU (**Supertonic 2** 44.1 kHz studio with 10 female/male voices, or compact 60 MB **Piper VITS** voices — downloadable from **Voices…** with full metadata and SHA-256 verification). Choose **Content** mode to read only the real content of a document (automatically skipping running headers, footers, page and line numbers, floating diagram labels, captions, footnotes, numeric tables and references, while de-hyphenating and flowing sentences smoothly across columns and pages), or **Everything** mode to read every word as it appears. Start reading from any page, right-click anywhere on a page for **Read from here**, or select any text and click **Read** — with live sentence highlighting and automatic page turning.
 - **Work with several files in tabs** — open multiple PDFs at once (from the file chooser, by dropping them on the window, or from the command line) and switch between them in a horizontal browser-style tab bar. Drag tabs to reorder them, click **+** (or press Ctrl+T) for a new tab, middle-click or press Ctrl+W to close a tab, and press Ctrl+Shift+T to reopen one you closed. Background tabs load lazily when you switch to them, so opening many files uses no extra startup time or memory.
 - **Open password-protected PDFs** — k-pdf asks for the password (the eye button shows what you typed) and opens the file. Everything works as usual: read, search, edit, sign, print. Saving keeps the same password, so the file stays protected. Files that are only protected against changes open without asking.
 - **Find words** — Ctrl+F searches the whole document and highlights every match; Enter goes to the next. It also finds words in scanned pages, photos and pictures, which k-pdf reads with built-in text recognition (OCR), even when a page was scanned crooked, sideways or upside down. On scanned pages you can then select and copy the text too. Open **OCR models…** in the ⋯ menu to pick or download a model (including multilingual **PP-OCRv6 Mobile** for 49–50 languages) or choose a custom model folder.
@@ -226,15 +227,15 @@ k-pdf compared with [MuPDF](https://mupdf.com), [poppler](https://poppler.freede
 
 | Task | k-pdf | MuPDF | poppler | Ghostscript |
 |---|--:|--:|--:|--:|
-| Render a page (time) | **37 ms** | 94 ms | 186 ms | 133 ms |
+| Render a page (time) | **41 ms** | 102 ms | 195 ms | 169 ms |
 | Render a page (peak memory) | **27 MB** | 65 MB | 43 MB | 55 MB |
 | Pixels matching MuPDF's render | **98.4%** | reference | 97.2% | 96.8% |
-| Extract all text (time) | **69 ms** | 659 ms | 554 ms | – |
-| Extract all text (peak memory) | **14 MB** | 54 MB | 40 MB | – |
-| Merge 5 files, 4,544 pages (time) | **399 ms** | 1.2 s | 3.8 s | – |
+| Extract all text (time) | **81 ms** | 720 ms | 585 ms | – |
+| Extract all text (peak memory) | **15 MB** | 54 MB | 40 MB | – |
+| Merge 5 files, 4,544 pages (time) | **379 ms** | 1.1 s | 3.7 s | – |
 | Merge (peak memory) | **135 MB** | 190 MB | 143 MB | – |
 | Lossless compression (output size) | **97.8%** | 99.0% | – | – |
-| Lossless compression (time) | 83 ms | **73 ms** | – | – |
+| Lossless compression (time) | 90 ms | **89 ms** | – | – |
 
 Times are the median of several runs after a warm-up, as the wall-clock time of the whole command (starting the program, opening the file and writing the result). Values across documents are geometric means. Memory is the peak resident memory of the process.
 
@@ -285,11 +286,11 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | Time to first page | Peak memory |
 |---|--:|--:|
-| Manual | 115 ms | 95 MB |
-| Maps | 166 ms | 94 MB |
-| Symbols | 129 ms | 122 MB |
-| Photo book | 393 ms | 139 MB |
-| R manual | 235 ms | 162 MB |
+| Manual | 106 ms | 96 MB |
+| Maps | 171 ms | 93 MB |
+| Symbols | 126 ms | 123 MB |
+| Photo book | 394 ms | 137 MB |
+| R manual | 230 ms | 164 MB |
 
 <details>
 <summary>All the numbers, per document</summary>
@@ -298,21 +299,21 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | k-pdf | MuPDF | poppler | Ghostscript |
 |---|--:|--:|--:|--:|
-| Manual | **19 ms** | 33 ms | 123 ms | 86 ms |
-| Maps | **63 ms** | 83 ms | 260 ms | 342 ms |
-| Symbols | **22 ms** | 103 ms | 148 ms | 88 ms |
-| Photo book | **123 ms** | 135 ms | 218 ms | 186 ms |
-| R manual | **23 ms** | 196 ms | 219 ms | 86 ms |
+| Manual | **23 ms** | 41 ms | 135 ms | 122 ms |
+| Maps | **64 ms** | 87 ms | 264 ms | 385 ms |
+| Symbols | **27 ms** | 113 ms | 163 ms | 141 ms |
+| Photo book | **125 ms** | 140 ms | 221 ms | 199 ms |
+| R manual | **24 ms** | 191 ms | 220 ms | 105 ms |
 
 **Rendering, peak memory**
 
 | Document | k-pdf | MuPDF | poppler | Ghostscript |
 |---|--:|--:|--:|--:|
 | Manual | **19 MB** | 33 MB | 28 MB | 41 MB |
-| Maps | **27 MB** | 43 MB | 29 MB | 42 MB |
-| Symbols | **23 MB** | 59 MB | 32 MB | 42 MB |
-| Photo book | **49 MB** | 153 MB | 139 MB | 149 MB |
-| R manual | **22 MB** | 92 MB | 42 MB | 45 MB |
+| Maps | **28 MB** | 43 MB | 30 MB | 42 MB |
+| Symbols | **24 MB** | 59 MB | 32 MB | 42 MB |
+| Photo book | **50 MB** | 153 MB | 139 MB | 149 MB |
+| R manual | **23 MB** | 92 MB | 42 MB | 45 MB |
 
 **Rendering, pixels that match** (each channel within 24 of 255)
 
@@ -338,21 +339,21 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | k-pdf | MuPDF | poppler |
 |---|--:|--:|--:|
-| Manual | **25 ms** | 383 ms | 119 ms |
-| Maps | **41 ms** | 284 ms | 315 ms |
-| Symbols | **569 ms** | 3.7 s | 8.0 s |
-| Photo book | **3.5 ms** | 30 ms | 29 ms |
-| R manual | **768 ms** | 10.2 s | 6.0 s |
+| Manual | **27 ms** | 385 ms | 126 ms |
+| Maps | **42 ms** | 289 ms | 319 ms |
+| Symbols | **565 ms** | 3.6 s | 7.8 s |
+| Photo book | **7.4 ms** | 46 ms | 35 ms |
+| R manual | **755 ms** | 10.4 s | 6.1 s |
 
 **Text extraction, peak memory**
 
 | Document | k-pdf | MuPDF | poppler |
 |---|--:|--:|--:|
-| Manual | **7.9 MB** | 23 MB | 21 MB |
-| Maps | **11 MB** | 54 MB | 23 MB |
-| Symbols | **41 MB** | 112 MB | 84 MB |
-| Photo book | **6.5 MB** | 34 MB | 20 MB |
-| R manual | **27 MB** | 95 MB | 122 MB |
+| Manual | **8.1 MB** | 23 MB | 21 MB |
+| Maps | **11 MB** | 55 MB | 23 MB |
+| Symbols | **42 MB** | 111 MB | 84 MB |
+| Photo book | **6.8 MB** | 34 MB | 20 MB |
+| R manual | **27 MB** | 95 MB | 121 MB |
 
 **Text extraction, words in common** (F1 score of the words found)
 
@@ -383,29 +384,29 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 | Document | k-pdf | MuPDF | Ghostscript |
 |---|--:|--:|--:|
-| Manual | 22 ms | **14 ms** | 292 ms |
-| Maps | 112 ms | **48 ms** | 1.8 s |
-| Symbols | **259 ms** | 281 ms | 12.0 s |
-| Photo book | **18 ms** | 22 ms | 456 ms |
-| R manual | **345 ms** | 487 ms | 20.2 s |
+| Manual | **24 ms** | 29 ms | 317 ms |
+| Maps | 122 ms | **55 ms** | 1.9 s |
+| Symbols | 265 ms | **259 ms** | 12.6 s |
+| Photo book | **24 ms** | 29 ms | 487 ms |
+| R manual | **329 ms** | 458 ms | 21.0 s |
 
 **Merging**
 
 | Tool | Time | Peak memory | Output size |
 |---|--:|--:|--:|
-| k-pdf | 399 ms | 135 MB | 72 MB |
-| MuPDF | 1.2 s | 190 MB | 73 MB |
-| poppler | 3.8 s | 143 MB | 88 MB |
+| k-pdf | 379 ms | 135 MB | 72 MB |
+| MuPDF | 1.1 s | 190 MB | 73 MB |
+| poppler | 3.7 s | 143 MB | 88 MB |
 
 **Desktop viewers, peak memory**
 
 | Document | k-pdf | MuPDF | Evince | Papers |
 |---|--:|--:|--:|--:|
-| Manual | 92 MB | **27 MB** | 127 MB | 200 MB |
-| Maps | 92 MB | **33 MB** | 123 MB | 200 MB |
-| Symbols | 122 MB | **52 MB** | 186 MB | 269 MB |
-| Photo book | 134 MB | **25 MB** | 292 MB | 346 MB |
-| R manual | 157 MB | **90 MB** | 230 MB | 297 MB |
+| Manual | 94 MB | **27 MB** | 127 MB | 201 MB |
+| Maps | 93 MB | **33 MB** | 124 MB | 200 MB |
+| Symbols | 122 MB | **52 MB** | 186 MB | 268 MB |
+| Photo book | 136 MB | **25 MB** | 294 MB | 346 MB |
+| R manual | 159 MB | **90 MB** | 231 MB | 297 MB |
 
 **Documents** (listed in [bench/corpus.txt](bench/corpus.txt))
 
@@ -419,7 +420,7 @@ Each viewer opens the document and is left alone for 5 seconds; the chart shows 
 
 </details>
 
-Measured on 2026-11-22 on Intel(R) Core(TM) Ultra 7 265 (20 threads, 31 GB RAM), Fedora Linux 43 (Workstation Edition), Linux 7.0.13-100.fc43.x86_64, with k-pdf v0.1.3-8-g221f209-dirty, MuPDF 1.27.2, poppler 25.07.0, Ghostscript 10.05.1, Evince 48.1, Papers 49.6. Rerun with `python3 bench/bench.py` (see the top of [bench/bench.py](bench/bench.py) for the options); it rebuilds k-pdf, measures everything again, redraws the charts and rewrites this section.
+Measured on 2026-12-31 on Intel(R) Core(TM) Ultra 7 265 (20 threads, 31 GB RAM), Fedora Linux 43 (Workstation Edition), Linux 7.0.13-100.fc43.x86_64, with k-pdf v0.1.3-12-gae1e34c-dirty, MuPDF 1.27.2, poppler 25.07.0, Ghostscript 10.05.1, Evince 48.1, Papers 49.6. Rerun with `python3 bench/bench.py` (see the top of [bench/bench.py](bench/bench.py) for the options); it rebuilds k-pdf, measures everything again, redraws the charts and rewrites this section.
 
 <!-- benchmarks:end -->
 

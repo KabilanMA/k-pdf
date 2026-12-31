@@ -17,7 +17,7 @@ use k_pdf::{Link, LinkTarget, TextChar};
 use crate::icons::{self, Icon};
 use crate::selection::{Caret, CaretStep, Move, Selection};
 use crate::worker::{DocInfo, Pool, Reply};
-use crate::{comments, compress, crop, editor, fields, form, images, links, password, positions, print, redact, rotate, search, selection, sidebar, signature, tabs, theme};
+use crate::{comments, compress, crop, editor, fields, form, images, links, password, positions, print, read_aloud, redact, rotate, search, selection, sidebar, signature, tabs, theme};
 
 /// Space around and between pages (points).
 pub const MARGIN: f32 = 16.0;
@@ -374,6 +374,8 @@ pub struct Tab {
     pub start_page: Option<usize>,
     pub start_spot: Option<f32>,
     pub jump: Option<(usize, Option<f32>)>,
+    /// Page position + display point where the user right-clicked on a page.
+    pub context_spot: Option<(usize, f32, f32)>,
 }
 
 /// A password prompt requested while handling a tab's worker replies.
@@ -451,6 +453,7 @@ impl Tab {
             start_page: None,
             start_spot: None,
             jump: None,
+            context_spot: None,
         }
     }
 
@@ -1398,13 +1401,13 @@ impl Tab {
         rows
     }
 
-    pub fn comment_overlays(&mut self, ctx: &egui::Context, anchors: &CommentAnchors, pool: &Pool) {
+    pub fn comment_overlays(&mut self, ctx: &egui::Context, anchors: &CommentAnchors, pool: &Pool) -> Option<read_aloud::StartTarget> {
         let view = self.view_rect;
         if let Some(open) = &self.comments.open {
             let (page, id) = (open.page, open.id);
             let Some(comment) = self.comments.find(&self.editor, page, id) else {
                 self.comments.open = None;
-                return;
+                return None;
             };
             let mut open = self.comments.open.take().expect("checked above");
             let action = comments::popup(ctx, &mut open, &comment, anchors.open, view);
@@ -1425,8 +1428,62 @@ impl Tab {
             match action {
                 comments::BarAction::Highlight(color) => self.highlight_selection(color, false, pool),
                 comments::BarAction::Comment => self.highlight_selection(self.comments.color, true, pool),
+                comments::BarAction::ReadFromHere => {
+                    if let Some((pos, offset)) = self.selection_start() {
+                        return Some(read_aloud::StartTarget::Char(pos, offset));
+                    }
+                    return Some(read_aloud::StartTarget::Page(self.current_page));
+                }
             }
         }
+        None
+    }
+
+    /// Returns `(page_pos, char_offset)` for the start of any active selection.
+    pub fn selection_start(&self) -> Option<(usize, usize)> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, _, start_pos, _) = sel.ordered(&self.order)?;
+        Some((start_pos, start.offset))
+    }
+
+    /// Smoothly scrolls the view so `rect` (display points) on `position` (0-based)
+    /// is comfortably visible.
+    pub fn scroll_to_rect(&mut self, position: usize, r: [f32; 4]) {
+        if position >= self.order.len() {
+            return;
+        }
+        let (tops, _) = self.layout();
+        let offset = self.pending_offset.unwrap_or(self.last_offset);
+        let (top, bottom) = (tops[position] + r[1] * self.zoom, tops[position] + r[3] * self.zoom);
+        let visible = top >= offset.y + 8.0 && bottom <= offset.y + self.viewport_size.y - 110.0;
+        if !visible {
+            let spot = r[1] - (self.viewport_size.y / 3.0 - 2.0 * MARGIN) / self.zoom;
+            self.go_to(position, Some(spot));
+        }
+    }
+
+    /// Builds a snapshot of this tab's pages and cached text for Read Aloud planning.
+    pub fn read_aloud_source(&self) -> Option<read_aloud::PlanSource> {
+        let doc = self.doc.as_ref()?;
+        let mut files = vec![doc.path.clone()];
+        files.extend(self.added.iter().cloned());
+        let page_sizes: Vec<(f32, f32)> = doc.page_sizes.iter().map(|s| (s.x, s.y)).collect();
+        let cached_chars = self
+            .chars
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        Some(read_aloud::PlanSource {
+            tab_id: self.id,
+            files,
+            order: self.order.clone(),
+            sources: self.sources.clone(),
+            page_sizes,
+            cached_chars,
+        })
     }
 
     pub fn save(&mut self, ctx: &egui::Context, target: PathBuf, after: After, pool: &Pool) {
@@ -2329,8 +2386,10 @@ impl Tab {
         dark_pages: bool,
         highlight_fields: bool,
         frame: u64,
-    ) -> (CommentAnchors, Vec<usize>) {
+        read_highlights: Option<&[read_aloud::PageHighlights]>,
+    ) -> (CommentAnchors, Vec<usize>, Option<read_aloud::StartTarget>) {
         let mut anchors = CommentAnchors::default();
+        let mut read_request: Option<read_aloud::StartTarget> = None;
         let (zoom_delta, pointer) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
         if zoom_delta != 1.0 && ui.ui_contains_pointer() {
             self.fit = Fit::None;
@@ -2346,7 +2405,7 @@ impl Tab {
         }
 
         let (tops, content) = self.layout();
-        let Some(doc) = &self.doc else { return (anchors, Vec::new()) };
+        let Some(doc) = &self.doc else { return (anchors, Vec::new(), None) };
         let sizes: Vec<Vec2> = self.order.iter().map(|&p| doc.page_sizes[p] * self.zoom).collect();
 
         let mut area = egui::ScrollArea::both().id_salt(("pages-scroll", self.id)).auto_shrink(false);
@@ -2395,6 +2454,20 @@ impl Tab {
                         None => (String::new(), Color32::GRAY),
                     };
                     painter.text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(14.0), color);
+                }
+                if let Some(hl_list) = read_highlights {
+                    let accent = theme::palette(ui).accent;
+                    let fill = accent.gamma_multiply(0.26);
+                    let stroke = egui::Stroke::new(1.0, accent.gamma_multiply(0.55));
+                    for (pos, rects) in hl_list {
+                        if *pos == i {
+                            for &[l, t, r, b] in rects {
+                                let r = Rect::from_min_max(rect.min + Vec2::new(l, t) * zoom, rect.min + Vec2::new(r, b) * zoom);
+                                painter.rect_filled(r.expand(1.5), 3.0, fill);
+                                painter.rect_stroke(r.expand(1.5), 3.0, stroke, egui::StrokeKind::Inside);
+                            }
+                        }
+                    }
                 }
                 if self.search.open {
                     for (index, (m, _)) in self.search.on_page(page).into_iter().enumerate() {
@@ -2494,6 +2567,36 @@ impl Tab {
             } else {
                 let response = ui.interact(screen_viewport, ui.id().with("pages"), Sense::click_and_drag());
                 self.pointer_selection(ui, &response, &visible, pool);
+                if response.secondary_clicked() {
+                    self.context_spot = ui.input(|i| i.pointer.interact_pos()).and_then(|p| {
+                        visible
+                            .iter()
+                            .zip(&visible_positions)
+                            .find(|((_, r), _)| r.contains(p))
+                            .map(|(&(_, r), &pos)| (pos, (p.x - r.min.x) / zoom, (p.y - r.min.y) / zoom))
+                    });
+                }
+                let ctx_spot = self.context_spot;
+                let sel_start = self.selection_start();
+                response.context_menu(|ui| {
+                    ui.set_min_width(180.0);
+                    if let Some((pos, offset)) = sel_start
+                        && ui.button("Read from selected text").clicked()
+                    {
+                        read_request = Some(read_aloud::StartTarget::Char(pos, offset));
+                        ui.close();
+                    }
+                    if let Some((pos, px, py)) = ctx_spot {
+                        if ui.button("Read from here").clicked() {
+                            read_request = Some(read_aloud::StartTarget::Point(pos, px, py));
+                            ui.close();
+                        }
+                        if ui.button(format!("Read from page {}", pos + 1)).clicked() {
+                            read_request = Some(read_aloud::StartTarget::Page(pos));
+                            ui.close();
+                        }
+                    }
+                });
                 let hit = response.hover_pos().and_then(|p| {
                     let &(key, rect) = visible.iter().find(|(_, r)| r.contains(p))?;
                     let &(0, page) = self.sources.get(key)? else { return None };
@@ -2551,7 +2654,7 @@ impl Tab {
             }
         }
         let kept = self.request_pages(ui.ctx(), &visible_positions, ppp, pool);
-        (anchors, kept)
+        (anchors, kept, read_request)
     }
 
     fn pointer_selection(&mut self, ui: &egui::Ui, response: &egui::Response, visible: &[(usize, Rect)], pool: &Pool) {

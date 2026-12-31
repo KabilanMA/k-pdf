@@ -24,6 +24,7 @@ mod password;
 mod positions;
 mod present;
 mod print;
+mod read_aloud;
 mod redact;
 mod rotate;
 #[cfg(feature = "script")]
@@ -169,6 +170,8 @@ enum Asked {
     Signature(u64),
     /// A custom folder containing OCR models.
     OcrDir,
+    /// A custom folder containing Read Aloud neural voice models.
+    VoicesDir,
 }
 
 struct Screenshot {
@@ -212,6 +215,8 @@ struct Viewer {
     dialog: dialog::Dialog<Asked>,
     /// The OCR models download & configuration dialog.
     ocr_dialog: ocr_ui::OcrDialog,
+    /// Read Aloud controller, floating player bar, and neural voices dialog.
+    read_aloud: read_aloud::ReadAloud,
     /// Signing: choosing a signature, or placing it (remembers last signature
     /// across tabs for the session).
     signing: signature::Signing,
@@ -271,6 +276,7 @@ impl Viewer {
             image_files: images::TempFiles::default(),
             dialog: dialog::Dialog::default(),
             ocr_dialog: ocr_ui::OcrDialog::default(),
+            read_aloud: read_aloud::ReadAloud::default(),
             signing: signature::Signing::default(),
             editor_fonts: editor::FontCache::default(),
             present: None,
@@ -536,6 +542,7 @@ impl Viewer {
         if self.confirm_overwrite.as_ref().is_some_and(|(tid, _)| *tid == id) {
             self.confirm_overwrite = None;
         }
+        self.read_aloud.invalidate_tab(id);
         self.tabs.remove(idx);
 
         // Don't leave a lone empty "New tab" standing by itself: collapse to
@@ -883,6 +890,33 @@ impl Viewer {
                 if let Some(action) = self.ocr_dialog.set_custom_dir(first) {
                     self.handle_ocr_dialog_action(action);
                 }
+            }
+            Asked::VoicesDir => {
+                self.read_aloud.set_custom_dir(first);
+            }
+        }
+    }
+
+    fn start_read_aloud(&mut self, target: read_aloud::StartTarget) {
+        let Some(tab) = self.active_tab() else { return };
+        let Some(source) = tab.read_aloud_source() else { return };
+        self.read_aloud.start_with_source(&self.ctx, source, target);
+    }
+
+    fn handle_read_aloud_action(&mut self, action: read_aloud::Action) {
+        match action {
+            read_aloud::Action::Start(target) => self.start_read_aloud(target),
+            read_aloud::Action::ScrollTo(pos, rect) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.scroll_to_rect(pos, rect);
+                }
+            }
+            read_aloud::Action::BrowseVoicesDir(dir) => {
+                let mut dialog = dialog::FileRequest::new().set_title("Choose Read Aloud voices folder");
+                if let Some(dir) = dir.filter(|d| d.is_dir()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                self.dialog.pick_folder(&self.ctx, Asked::VoicesDir, dialog);
             }
         }
     }
@@ -1362,7 +1396,7 @@ impl Viewer {
     // ------------------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_in_app_open() {
+        if self.dialog.is_in_app_open() || self.read_aloud.is_voices_open() {
             return;
         }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -1423,6 +1457,13 @@ impl Viewer {
                 }
                 if pressed(Modifiers::NONE, Key::F3) || pressed(Modifiers::COMMAND, Key::G) {
                     self.tabs[self.active].step_match(true);
+                }
+                if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::L) {
+                    let target = self.tabs[self.active]
+                        .selection_start()
+                        .map(|(p, c)| read_aloud::StartTarget::Char(p, c))
+                        .unwrap_or(read_aloud::StartTarget::Page(self.tabs[self.active].current_page));
+                    self.start_read_aloud(target);
                 }
             }
         }
@@ -1921,6 +1962,21 @@ impl Viewer {
         {
             self.set_dark_pages(!self.dark_pages);
         }
+        let read_on = self.read_aloud.is_open();
+        if icons::button(ui, Icon::ReadAloud, None, read_on, true)
+            .on_hover_text("Read aloud (Ctrl+Shift+L): read only document content or everything with natural neural voices")
+            .clicked()
+        {
+            if read_on {
+                self.read_aloud.close();
+            } else {
+                let target = self.tabs[self.active]
+                    .selection_start()
+                    .map(|(p, c)| read_aloud::StartTarget::Char(p, c))
+                    .unwrap_or(read_aloud::StartTarget::Page(self.tabs[self.active].current_page));
+                self.start_read_aloud(target);
+            }
+        }
         divider(ui);
         if icons::button(ui, Icon::Sparkle, None, false, true)
             .on_hover_text("Clean up scanned pages: make scans and photographed or handwritten pages clear and crisp. Pick the pages; the others stay as they are.")
@@ -2033,6 +2089,26 @@ impl Viewer {
                 .clicked()
             {
                 self.ocr_dialog.open();
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Read aloud").shortcut_text("Ctrl+Shift+L"))
+                .on_hover_text("Read document content or everything aloud from the current page or selected text")
+                .clicked()
+            {
+                let target = self.tabs[self.active]
+                    .selection_start()
+                    .map(|(p, c)| read_aloud::StartTarget::Char(p, c))
+                    .unwrap_or(read_aloud::StartTarget::Page(self.tabs[self.active].current_page));
+                self.start_read_aloud(target);
+                ui.close();
+            }
+            if ui
+                .button("Read aloud voices…")
+                .on_hover_text("Download expressive neural voices (Supertonic 2, Piper VITS) or choose a custom voices folder")
+                .clicked()
+            {
+                self.read_aloud.open_voices_dialog();
                 ui.close();
             }
             ui.separator();
@@ -2403,6 +2479,9 @@ impl eframe::App for Viewer {
         // Main view (active tab's pages, images, or start screen).
         let mut anchors = CommentAnchors::default();
         let mut kept_pages = Vec::new();
+        let mut read_start_req: Option<read_aloud::StartTarget> = None;
+        let active_tab_id = self.active_tab().map(|t| t.id);
+        let active_read_hl = active_tab_id.and_then(|id| self.read_aloud.active_highlights(id));
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(palette.canvas))
             .show(ui, |ui| {
@@ -2413,7 +2492,7 @@ impl eframe::App for Viewer {
                             ui.push_id(tab_id, |ui| imgs.view(ui));
                             false
                         } else if tab.doc.is_some() {
-                            let (a, k) = ui.push_id(tab_id, |ui| {
+                            let (a, k, r) = ui.push_id(tab_id, |ui| {
                                 tab.pages(
                                     ui,
                                     &self.pool,
@@ -2422,10 +2501,12 @@ impl eframe::App for Viewer {
                                     self.dark_pages,
                                     self.highlight_fields,
                                     self.frame,
+                                    active_read_hl.as_deref(),
                                 )
                             }).inner;
                             anchors = a;
                             kept_pages = k;
+                            read_start_req = r;
                             false
                         } else {
                             true
@@ -2460,8 +2541,10 @@ impl eframe::App for Viewer {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let tab_id = tab.id;
             let pdf = tab.doc.is_some() && tab.images.is_none();
-            if pdf && !tab.crop_mode && !tab.redact_mode && !tab.edit_mode && !self.signing.is_placing() {
-                tab.comment_overlays(&ctx, &anchors, &self.pool);
+            if pdf && !tab.crop_mode && !tab.redact_mode && !tab.edit_mode && !self.signing.is_placing()
+                && let Some(target) = tab.comment_overlays(&ctx, &anchors, &self.pool)
+            {
+                read_start_req = Some(target);
             }
             if pdf {
                 let sig_action = self
@@ -2546,12 +2629,29 @@ impl eframe::App for Viewer {
             self.add_images_dialog(tab_id, at);
         }
 
+        if let Some(target) = read_start_req {
+            self.start_read_aloud(target);
+        }
+        if let Some(action) = self.read_aloud.poll(&ctx, active_tab_id) {
+            self.handle_read_aloud_action(action);
+        }
+        if let Some(tab) = self.active_tab()
+            && tab.doc.is_some()
+            && tab.images.is_none()
+            && let Some(action) = self.read_aloud.show_bar(&ctx, tab.view_rect, tab.id, tab.current_page)
+        {
+            self.handle_read_aloud_action(action);
+        }
+
         drop_highlight(&ctx);
         if let Some(action) = self.ocr_dialog.poll() {
             self.handle_ocr_dialog_action(action);
         }
         if let Some(action) = self.ocr_dialog.show(&ctx, file_dialog_open) {
             self.handle_ocr_dialog_action(action);
+        }
+        if let Some(action) = self.read_aloud.show_voices_modal(&ctx, file_dialog_open) {
+            self.handle_read_aloud_action(action);
         }
         self.unsaved_prompt(&ctx);
         self.overwrite_prompt(&ctx);

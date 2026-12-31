@@ -708,6 +708,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fastrand-contrib"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb6c045880cda8f657f4859baf534963ff0595e2dcce0de5f52dcdf3076c290b"
+dependencies = [
+ "fastrand",
+]
+
+[[package]]
 name = "fax"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1312,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "k-pdf"
-version = "0.1.0"
+version = "0.1.6"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -1334,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "k-pdf-viewer"
-version = "0.1.0"
+version = "0.1.6"
 dependencies = [
  "eframe",
  "k-pdf",
@@ -2263,6 +2278,8 @@ version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43c230fa4ade87c913f61dbd911b7eb0d49460ceff3f1e4fabc837fac191137c"
 dependencies = [
+ "fastrand",
+ "fastrand-contrib",
  "flatbuffers",
  "num_cpus",
  "rayon",

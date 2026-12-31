@@ -221,6 +221,7 @@ impl Comments {
 pub enum BarAction {
     Highlight([u8; 3]),
     Comment,
+    ReadFromHere,
 }
 
 /// The bar shown over selected text. `anchor` is the selection's first
@@ -272,6 +273,12 @@ pub fn selection_bar(ctx: &egui::Context, anchor: Rect, view: Rect, current: [u8
                     .clicked()
                 {
                     action = Some(BarAction::Comment);
+                }
+                if icons::button(ui, Icon::ReadAloud, Some("Read"), false, true)
+                    .on_hover_text("Start Read Aloud from this selected text")
+                    .clicked()
+                {
+                    action = Some(BarAction::ReadFromHere);
                 }
             });
         });

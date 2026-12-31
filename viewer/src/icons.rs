@@ -52,6 +52,8 @@ pub enum Icon {
     Eye,
     /// Hiding a password: an eye struck through.
     EyeOff,
+    /// Read aloud: a speaker cone with sound waves.
+    ReadAloud,
 }
 
 /// Draws `icon` in `rect` (laid out on a 16 × 16 grid).
@@ -275,6 +277,11 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             for y in [7.5, 10.0, 12.5] {
                 line(&[(5.5, y), (11.0, y)]);
             }
+        }
+        Icon::ReadAloud => {
+            closed(&[(2.0, 6.0), (5.0, 6.0), (8.5, 3.0), (8.5, 13.0), (5.0, 10.0), (2.0, 10.0)]);
+            line(&arc(8.5, 8.0, 3.2, -48.0, 48.0));
+            line(&arc(8.5, 8.0, 5.8, -52.0, 52.0));
         }
     }
 }

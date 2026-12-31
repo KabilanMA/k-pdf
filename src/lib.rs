@@ -36,6 +36,7 @@ mod object;
 #[cfg(feature = "ocr")]
 pub mod ocr;
 mod parser;
+pub mod read;
 #[cfg(feature = "compress")]
 pub mod scan;
 #[cfg(feature = "render")]
@@ -43,6 +44,8 @@ mod render;
 pub mod search;
 mod std14;
 mod text;
+#[cfg(feature = "tts")]
+pub mod tts;
 mod writer;
 mod xref;
 #[doc(hidden)]

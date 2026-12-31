@@ -306,6 +306,22 @@ Left to right: Open, Save; Undo, Redo; the editing tools in a group (Edit text, 
 
 The Open, Save, Insert, Add images and Folder dialogs (`viewer/src/dialog.rs`) open immediately as a fast in-app modal (with Places sidebar, virtualized file list, sorting, filtering, multi-select, inline new-folder creation and inline overwrite confirmation), avoiding the 0.6–1.5 s cold-start and ~300 MB memory overhead of GNOME's XDG portal spawning Nautilus on Linux. A **System dialog…** button in the header hands off to `rfd` on a background thread (with the viewer window attached via `set_parent`) whenever the native OS chooser is needed; running `rfd` off the UI thread keeps the viewer responsive while the portal dialog is open. Document info (`viewer/src/tab.rs`) is likewise an in-app modal rather than a second OS window. One file dialog is open at a time; asking for another meanwhile does nothing.
 
+### Read Aloud (`src/read.rs`, `src/tts/`, `viewer/src/read_aloud.rs`)
+
+Read Aloud combines document-aware content extraction with local, expressive neural text-to-speech on `rten 0.24` (zero C++ ML runtimes, zero extra audio link dependencies):
+
+- **Content vs Everything (`src/read.rs`)**:
+  - `ReadMode::Everything` reads all extracted text in reading order across pages (joining hyphenated line wraps and expanding ligatures).
+  - `ReadMode::Content` models the document's dominant body font height and cross-page top/bottom margin repetitions to skip running headers/footers, page and margin line numbers, rotated arXiv/margin stamps, copyright/DOI/ACM boilerplate, small-font footnotes, figure/table captions, scattered diagram labels, dense numeric tables, and the References/Bibliography section — while preserving the title, abstract, section headings, and continuous prose across column and page breaks (with inline numeric citation brackets removed and abbreviations preserved during sentence splitting).
+- **Expressive Neural Voices (`src/tts/`)**:
+  - **Supertonic 2** (`Supertone/supertonic-2`, 44.1 kHz, 10 voices `F1`–`F5` / `M1`–`M5`, 5 languages, ~251 MB, zero external phonemizer): runs all 4 ONNX modules (`duration_predictor`, `text_encoder`, 5-step flow-matching `vector_estimator`, `vocoder`) directly on `rten` (~0.34 s for ~9.6 s of audio, ~285 MB peak RSS).
+  - **Piper VITS** (`en_US-lessac-medium`, `en_US-ryan-medium`, `en_GB-cori-medium`, 22.05 kHz, ~60 MB each, MIT): runs directly on `rten` (~0.29 s for ~7.2 s of audio), phonemizing via `espeak-ng --ipa` (with a built-in fallback).
+  - Falls back to system speech (`espeak-ng` / `say` / `System.Speech`) when no neural voice is downloaded yet, with a **Voices…** modal for downloading, verifying (SHA-256), switching, or choosing a custom voices folder (`K_PDF_TTS_MODELS` / `K_PDF_TTS_MODEL`; settings saved in `$XDG_STATE_HOME/k-pdf/tts`).
+- **Playback & Viewer UX (`viewer/src/read_aloud.rs`)**:
+  - Lazy-loads neural weights only when Read Aloud starts and drops them on close; uses a 2-sentence lookahead channel for gapless transitions and streams raw PCM to `pw-play` / `paplay` / `aplay` (Linux), `afplay` (macOS), or WinMM (Windows).
+  - Start from any page (toolbar speaker button / `Ctrl+Shift+L` / **From p.N**), from any selected text (**Read** in the selection bar), or from any spot on a page (right-click → **Read from here** / **Read from page N**), with live sentence highlighting and auto-scrolling.
+  - CLI commands: `k-pdf-cli read <file.pdf> [--mode content|everything] [--page N]` and `k-pdf-cli speak <text> <out.wav> [--model ...] [--speaker F1] [--speed 1.0] [--dir <voices>]`.
+
 ### Reading text in images
 
 `src/ocr/` (feature `ocr`, on by default) reads text in images on the pure-Rust `rten` runtime, supporting both [ocrs](https://github.com/robertknight/ocrs) 0.12 (default, Latin script, ~12 MB) and **PaddleOCR PP-OCRv6 Mobile** ONNX models (Tiny: ~6 MB, 49 languages including Chinese and Latin; Small: ~30 MB, 50 languages including Chinese, Japanese and Latin; character dictionaries are read directly from each recognition model's ONNX metadata). Models are not compiled into the program:
@@ -432,6 +448,9 @@ The default build includes compression, which compiles two C libraries (libdefla
 | `viewer/src/rotate.rs` | Rotate mode: the rotate panel |
 | `viewer/src/compress.rs` | The Compress dialog and the Brotli warning |
 | `viewer/src/search.rs` | The search bar, the matches and stepping through them |
+| `src/read.rs` | Document reading planner: Read Content (cross-page header/footer/diagram/footnote/reference filtering) vs Read Everything |
+| `src/tts/` | Pure-Rust neural TTS on `rten` (Supertonic 2 studio 44.1 kHz + Piper VITS 22 kHz), voice catalog, SHA-256 verification and settings |
+| `viewer/src/read_aloud.rs` | Read Aloud controller, 2-sentence lookahead playback, floating player bar and downloadable Voices dialog |
 | `viewer/src/ocr_ui.rs` | The OCR models dialog: model dropdown with metadata, custom folder picker, background downloader with SHA-256 verification |
 | `packaging/fetch-ocr-models.sh` | Downloads the text-recognition models (checked by SHA-256) |
 | `viewer/src/dialog.rs` | Fast in-app file/folder modal chooser with optional background OS dialog (`rfd`) fallback |

@@ -37,6 +37,8 @@ USAGE:
                       [--font <family>] [--ink black|blue]
     k-pdf-cli search  <file.pdf> <words> [--case] [--words] [--no-images]
     k-pdf-cli ocr     <file.pdf> [--page N]
+    k-pdf-cli read    <file.pdf> [--mode content|everything] [--page N]
+    k-pdf-cli speak   <text> <out.wav> [--model supertonic-2|piper-lessac|piper-ryan|piper-cori] [--speaker F1] [--speed 1.0] [--dir <voices>]
     k-pdf-cli scan    <out.pdf> <photo>... [--mode color|gray|bw|original] [--whole]
                       [--no-straighten] [--handwriting] [--corners x1,y1,x2,y2,x3,y3,x4,y4]
     k-pdf-cli images  <out.pdf> <image>...
@@ -97,6 +99,9 @@ COMMANDS:
              only). Text in images (scans, photos, figures) is read too, unless
              --no-images, when the text-recognition models are installed
     ocr      Print the text read in the images of each page (or one page)
+    read     Plan speech units for Read Aloud (--mode content (default) skips headers,
+             footers, page numbers, diagrams and references; --mode everything reads all text)
+    speak    Synthesize text to a WAV file using an installed neural voice model
     images   Make a PDF from images kept as they are, one page per image (JPEG, PNG,
              GIF, BMP, TIFF or WebP). JPEGs are copied in unchanged
     scan     Make a PDF from photos of pages (JPEG, PNG, GIF, BMP, TIFF or WebP), one
@@ -156,6 +161,8 @@ fn main() -> ExitCode {
         Some("images") if args.len() >= 3 => images(&args[1..]),
         Some("search") if args.len() >= 3 => search(&args[1..]),
         Some("ocr") if args.len() >= 2 => ocr(&args[1..]),
+        Some("read") if args.len() >= 2 => read_cmd(&args[1..]),
+        Some("speak") if args.len() >= 3 => speak_cmd(&args[1..]),
         Some("-V" | "--version") => {
             println!("k-pdf-cli {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -1165,4 +1172,125 @@ fn write_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> std::io::Resul
     chunk(&mut file, b"IDAT", &idat)?;
     chunk(&mut file, b"IEND", &[])?;
     file.flush()
+}
+
+fn read_cmd(args: &[String]) -> CliResult {
+    let mut path = None;
+    let mut mode = k_pdf::read::ReadMode::Content;
+    let mut only_page: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                i += 1;
+                let v = args.get(i).ok_or("--mode needs content or everything")?;
+                mode = k_pdf::read::ReadMode::from_id(v).ok_or("expected --mode content or everything")?;
+            }
+            "--page" => {
+                i += 1;
+                let p: usize = args.get(i).ok_or("--page needs a page number")?.parse()?;
+                if p == 0 {
+                    return Err("page numbers start at 1".into());
+                }
+                only_page = Some(p - 1);
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option: {s}").into()),
+            s => path = Some(s),
+        }
+        i += 1;
+    }
+    let path = path.ok_or("expected a PDF path")?;
+    let doc = open_pdf(path)?;
+    let pages = doc.pages()?;
+    let mut extractor = TextExtractor::new(&doc);
+    let mut extracted: Vec<(f32, f32, Vec<k_pdf::TextChar>)> = Vec::with_capacity(pages.len());
+    for page in &pages {
+        let (w, h) = page.display_size(&doc);
+        let chars = extractor.extract_chars(page)?;
+        extracted.push((w as f32, h as f32, chars));
+    }
+    let inputs: Vec<k_pdf::read::PageInput<'_>> = extracted
+        .iter()
+        .map(|(w, h, c)| k_pdf::read::PageInput { width: *w, height: *h, chars: c })
+        .collect();
+    let units = k_pdf::read::plan_document(&inputs, mode);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for (idx, u) in units.iter().enumerate() {
+        if let Some(p) = only_page
+            && u.page != p
+            && !u.spans.iter().any(|s| s.page == p)
+        {
+            continue;
+        }
+        let kind = match u.kind {
+            k_pdf::read::UnitKind::Title => "TITLE",
+            k_pdf::read::UnitKind::Heading => "HEAD",
+            k_pdf::read::UnitKind::Paragraph => "BODY",
+            k_pdf::read::UnitKind::Raw => "RAW",
+        };
+        writeln!(out, "[{:>3} p.{} {kind}] {}", idx + 1, u.page + 1, u.text)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(feature = "tts")]
+fn speak_cmd(args: &[String]) -> CliResult {
+    let text = &args[0];
+    let out_path = &args[1];
+    let mut model: Option<k_pdf::tts::VoiceModelId> = None;
+    let mut speaker = "F1".to_string();
+    let mut speed = 1.0f32;
+    let mut dir: Option<std::path::PathBuf> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                let v = args.get(i).ok_or("--model needs a model id")?;
+                model = Some(k_pdf::tts::VoiceModelId::from_id(v).ok_or("unknown TTS model id")?);
+            }
+            "--speaker" => {
+                i += 1;
+                speaker = args.get(i).ok_or("--speaker needs a speaker id")?.clone();
+            }
+            "--speed" => {
+                i += 1;
+                speed = args.get(i).ok_or("--speed needs a number")?.parse()?;
+            }
+            "--dir" => {
+                i += 1;
+                dir = Some(std::path::PathBuf::from(args.get(i).ok_or("--dir needs a path")?));
+            }
+            s => return Err(format!("unknown option: {s}").into()),
+        }
+        i += 1;
+    }
+    let mut settings = k_pdf::tts::TtsSettings::load();
+    if let Some(m) = model {
+        settings.model = m;
+    }
+    if let Some(d) = dir {
+        settings.custom_dir = Some(d);
+    }
+    let (voices_dir, id) = k_pdf::tts::find_active_voice_model(&settings)
+        .ok_or("no neural voice model installed; download one in k-pdf Read Aloud Voices")?;
+    let mut engine = k_pdf::tts::TtsEngine::load(&voices_dir, id, &speaker)?;
+    let audio = engine.synthesize(text, speed)?;
+    let wav = k_pdf::tts::encode_wav(&audio);
+    std::fs::write(out_path, &wav)?;
+    let dur = audio.samples.len() as f32 / audio.sample_rate.max(1) as f32;
+    println!(
+        "wrote {out_path} ({:.2} s, {} Hz, {} samples, model={})",
+        dur,
+        audio.sample_rate,
+        audio.samples.len(),
+        id.id()
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "tts"))]
+fn speak_cmd(_args: &[String]) -> CliResult {
+    Err("k-pdf-cli was built without the `tts` feature".into())
 }
