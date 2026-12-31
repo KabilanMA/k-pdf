@@ -209,18 +209,7 @@ kbd {
   .toc:not(.open) .toc-list { display: none; }
 }
 .guide h1 { font-size: clamp(2rem, 4vw, 2.6rem); margin: 0 0 8px; }
-.guide > .intro { color: var(--muted); font-size: 1.1rem; margin: 0 0 24px; }
-.quick-cards {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; margin: 0 0 28px;
-}
-.quick-card {
-  display: flex; flex-direction: column; gap: 4px; padding: 13px 15px;
-  background: var(--bg-card); border: 1px solid var(--line); border-radius: 12px;
-  color: var(--text); transition: border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
-}
-.quick-card:hover { text-decoration: none; border-color: var(--brand); transform: translateY(-2px); box-shadow: var(--shadow); }
-.quick-card strong { font-size: 0.96rem; color: var(--brand-text); }
-.quick-card span { font-size: 0.85rem; color: var(--muted); line-height: 1.4; }
+.guide > .intro { color: var(--muted); font-size: 1.1rem; margin: 0 0 32px; }
 .code-wrap { position: relative; }
 .code-wrap pre { padding-right: 72px; }
 .copy-btn {

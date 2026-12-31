@@ -459,6 +459,8 @@ The default build includes compression, which compiles two C libraries (libdefla
 | `src/read.rs` | Document reading planner: Read Content (cross-page header/footer/diagram/footnote/reference filtering) vs Read Everything |
 | `src/tts/` | Pure-Rust neural TTS on `rten` (Supertonic 2, Kokoro-82M v1.0, Piper VITS), hardware scanner, auto-managed GPU/CPU runtimes (Chatterbox, Orpheus 3B, F5-TTS, Sesame CSM-1B), SHA-256 verification and settings |
 | `viewer/src/read_aloud.rs` | Read Aloud controller, 2-sentence lookahead playback, floating player bar, hardware-aware Voices dialog and one-click auto-setup |
+| `src/update.rs` | Self-updater: GitHub Releases checker, SHA-256 checksum verification, atomic in-place installers for Linux, Windows, and macOS, and settings |
+| `viewer/src/update_ui.rs` | In-app Update dialog, silent startup update check, toolbar update badge, and unsaved-changes guard |
 | `viewer/src/ocr_ui.rs` | The OCR models dialog: model dropdown with metadata, custom folder picker, background downloader with SHA-256 verification |
 | `packaging/fetch-ocr-models.sh` | Downloads the text-recognition models (checked by SHA-256) |
 | `viewer/src/dialog.rs` | Fast in-app file/folder modal chooser with optional background OS dialog (`rfd`) fallback |

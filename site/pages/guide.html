@@ -64,29 +64,6 @@
     <h1>The k-pdf guide</h1>
     <p class="intro">How to install k-pdf and use every feature, step by step. On a Mac, press <kbd>Cmd</kbd> wherever this guide says <kbd>Ctrl</kbd>. Click any screenshot to view it full size.</p>
 
-    <div class="quick-cards" aria-label="Highlights">
-      <a class="quick-card" href="#read-aloud">
-        <strong>Read aloud</strong>
-        <span>Natural offline neural voices, Content mode &amp; hardware-aware auto-setup</span>
-      </a>
-      <a class="quick-card" href="#tabs">
-        <strong>Browser-style tabs</strong>
-        <span>Open multiple PDFs at once with lazy background loading</span>
-      </a>
-      <a class="quick-card" href="#ocr-models">
-        <strong>Multilingual OCR</strong>
-        <span>Find words in scans across Latin, CJK, Korean, Arabic, Cyrillic &amp; Hindi</span>
-      </a>
-      <a class="quick-card" href="#compress">
-        <strong>Smart compression</strong>
-        <span>Lossless or quality-based image shrinking (300 / 150 / 96 DPI)</span>
-      </a>
-      <a class="quick-card" href="#languages-colors">
-        <strong>RTL, CJK &amp; true color</strong>
-        <span>Arabic/Hebrew BiDi, vertical CJK, ICC profiles &amp; smooth gradients</span>
-      </a>
-    </div>
-
     <section id="install">
       <h2>Install</h2>
       <p>Download k-pdf {{version}} for your system from the <a href="index.html#download">download section</a> or the <a href="{{release_url}}">release page</a>, then follow the steps for your system.</p>
@@ -125,6 +102,8 @@ cd k-pdf-*-linux-x86_64
         <p class="tip"><strong>Tip:</strong> <code>sudo PREFIX=/usr/local ./install.sh</code> installs it for all users, and <code>./install.sh --uninstall</code> removes it.</p>
       </div>
       <p>The downloads include the default text-recognition models used to find words in Latin-script scans and photos, so there is nothing else to install. Additional language packs for <a href="#ocr-models">multilingual OCR</a> and <a href="#read-aloud">Read Aloud voices</a> can be downloaded in one click inside the app.</p>
+      <h3>Automatic updates</h3>
+      <p>You never need to uninstall and reinstall k-pdf when a new version comes out. k-pdf silently checks GitHub Releases in the background (you can turn this off at any time) and shows an <strong>Update v…</strong> button in the toolbar whenever a newer release is available—or choose <strong>Check for updates…</strong> in the <strong>⋯</strong> menu at any time. Clicking <strong>Update and restart</strong> downloads the release, verifies its SHA-256 checksum, replaces the installed binaries in place (keeping your settings, reading positions, OCR models, and voices), and reopens your tabs. From the command line, run <code>k-pdf-cli update</code> (or <code>k-pdf-cli update --check</code>).</p>
     </section>
 
     <section id="open">
@@ -158,7 +137,7 @@ cd k-pdf-*-linux-x86_64
         <li>The editing tools: <strong>Edit text</strong>, <strong>Crop</strong>, <strong>Rotate</strong>, <strong>Redact</strong>, <strong>Form</strong>, <strong>Comment</strong> and <strong>Sign</strong>.</li>
         <li>Viewing and listening aids that don't change the document: <strong>Search</strong>, <strong>Read aloud</strong> (the speaker), <strong>Sidebar</strong> and <strong>Dark pages</strong>.</li>
         <li><strong>Clean up scanned pages</strong> (the sparkle) and <strong>Present</strong>.</li>
-        <li>The file name (with a dot when there are unsaved changes) and the <strong>⋯</strong> menu with <strong>Save as</strong>, <strong>Delete pages</strong>, <strong>Insert pages or images</strong>, <strong>Print</strong>, <strong>Compress</strong>, <strong>OCR models…</strong>, <strong>Read aloud voices…</strong>, <strong>Document info</strong> and the theme.</li>
+        <li>The file name (with a dot when there are unsaved changes) and the <strong>⋯</strong> menu with <strong>Save as</strong>, <strong>Delete pages</strong>, <strong>Insert pages or images</strong>, <strong>Print</strong>, <strong>Compress</strong>, <strong>OCR models…</strong>, <strong>Read aloud voices…</strong>, <strong>Check for updates…</strong>, <strong>Document info</strong> and the theme.</li>
       </ul>
       <p>Hover over a button to see its name and shortcut. Page navigation and zoom float at the bottom of the window, with buttons to fit the page's width or the whole page.</p>
       {{shot:read|A document open in k-pdf, with page thumbnails on the left and the zoom bar at the bottom.}}
@@ -515,7 +494,9 @@ k-pdf-cli text     paper.pdf                              # all the text
 k-pdf-cli fill     form.pdf out.pdf "Name=Ada Lovelace" "Agree=on"
 k-pdf-cli sign     contract.pdf signed.pdf 2 72 640 150 --text "Jane Doe" --ink blue
 k-pdf-cli text     locked.pdf --password "the password"
-k-pdf-cli decrypt  locked.pdf unlocked.pdf --password "the password"</code></pre>
+k-pdf-cli decrypt  locked.pdf unlocked.pdf --password "the password"
+k-pdf-cli update   --check                                # check for a newer release
+k-pdf-cli update                                          # download and update k-pdf in place</code></pre>
       <p>Run <code>k-pdf-cli --help</code> for everything it can do. On Linux the installer puts it on your path; on Windows it is next to <code>k-pdf.exe</code>; on macOS it is inside the app.</p>
     </section>
 

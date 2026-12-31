@@ -47,6 +47,7 @@ mod std14;
 mod text;
 #[cfg(feature = "tts")]
 pub mod tts;
+pub mod update;
 mod writer;
 mod xref;
 #[doc(hidden)]

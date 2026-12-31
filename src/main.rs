@@ -42,6 +42,7 @@ USAGE:
     k-pdf-cli scan    <out.pdf> <photo>... [--mode color|gray|bw|original] [--whole]
                       [--no-straighten] [--handwriting] [--corners x1,y1,x2,y2,x3,y3,x4,y4]
     k-pdf-cli images  <out.pdf> <image>...
+    k-pdf-cli update  [--check]
 
     Password-protected PDFs: add --password <password> (the user's or the
     owner's) to any command. Saved copies keep the same password.
@@ -117,7 +118,10 @@ COMMANDS:
              gray, bw for black and white, or original). --handwriting darkens
              faint ink and pencil and keeps ruled lines light (and out of bw). --whole uses the whole photo; --corners gives the page's
              corners (top left, top right, bottom right, bottom left, in pixels)
-             when there is one photo";
+             when there is one photo
+    update   Check GitHub Releases for a newer version of k-pdf and replace the
+             installed k-pdf and k-pdf-cli in place (--check only checks without
+             downloading or modifying files)";
 
 /// The password given with `--password`, for protected files.
 static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -170,6 +174,7 @@ fn main() -> ExitCode {
         Some("read") if args.len() >= 2 => read_cmd(&args[1..]),
         Some("voices") => voices_cmd(&args[1..]),
         Some("speak") if args.len() >= 3 => speak_cmd(&args[1..]),
+        Some("update") => update_cmd(&args[1..]),
         Some("-V" | "--version") => {
             println!("k-pdf-cli {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -1446,4 +1451,50 @@ fn speak_cmd(args: &[String]) -> CliResult {
 #[cfg(not(feature = "tts"))]
 fn speak_cmd(_args: &[String]) -> CliResult {
     Err("k-pdf-cli was built without the `tts` feature".into())
+}
+
+fn update_cmd(args: &[String]) -> CliResult {
+    let check_only = args.iter().any(|a| a == "--check");
+    let current = k_pdf::update::Version::current();
+    println!("k-pdf v{current} — checking GitHub Releases…");
+    match k_pdf::update::check_for_updates()? {
+        k_pdf::update::CheckResult::UpToDate { latest, .. } => {
+            println!("Already up to date (latest release is v{latest}).");
+            Ok(())
+        }
+        k_pdf::update::CheckResult::Available(rel) => {
+            println!("Update available: {} ({})", rel.title, rel.asset.name);
+            if !rel.notes.is_empty() {
+                println!("\n{}\n", rel.notes);
+            }
+            if check_only {
+                println!("Run `k-pdf-cli update` to download and replace the installed copy in place.");
+                return Ok(());
+            }
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut last_pct = 101u64;
+            let stage = k_pdf::update::download_and_apply(&rel, &[], &cancel, |st| match st {
+                k_pdf::update::UpdateStage::Downloading { downloaded, total } if total > 0 => {
+                    let pct = (downloaded * 100 / total).min(100);
+                    if pct != last_pct && (pct == 100 || pct.abs_diff(last_pct) >= 10) {
+                        last_pct = pct;
+                        eprintln!("  downloading: {pct}% ({downloaded} / {total} bytes)");
+                    }
+                }
+                k_pdf::update::UpdateStage::Verifying => eprintln!("  verifying SHA-256…"),
+                k_pdf::update::UpdateStage::Extracting => eprintln!("  extracting…"),
+                k_pdf::update::UpdateStage::Installing => eprintln!("  replacing installed files…"),
+                _ => {}
+            })?;
+            match stage {
+                k_pdf::update::UpdateStage::ReadyToRestart { handoff_started: true, .. } => {
+                    println!("Update to v{} staged; replacing installed files now.", rel.version);
+                }
+                _ => {
+                    println!("Updated k-pdf to v{} in place.", rel.version);
+                }
+            }
+            Ok(())
+        }
+    }
 }

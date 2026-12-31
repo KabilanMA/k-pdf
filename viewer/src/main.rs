@@ -37,6 +37,7 @@ mod tab;
 mod tabs;
 mod theme;
 mod titlebar;
+mod update_ui;
 mod worker;
 
 use std::path::{Path, PathBuf};
@@ -215,6 +216,8 @@ struct Viewer {
     dialog: dialog::Dialog<Asked>,
     /// The OCR models download & configuration dialog.
     ocr_dialog: ocr_ui::OcrDialog,
+    /// Self-updater dialog and silent background checker.
+    update_dialog: update_ui::UpdateDialog,
     /// Read Aloud controller, floating player bar, and neural voices dialog.
     read_aloud: read_aloud::ReadAloud,
     /// Signing: choosing a signature, or placing it (remembers last signature
@@ -276,6 +279,7 @@ impl Viewer {
             image_files: images::TempFiles::default(),
             dialog: dialog::Dialog::default(),
             ocr_dialog: ocr_ui::OcrDialog::default(),
+            update_dialog: update_ui::UpdateDialog::default(),
             read_aloud: read_aloud::ReadAloud::default(),
             signing: signature::Signing::default(),
             editor_fonts: editor::FontCache::default(),
@@ -294,6 +298,19 @@ impl Viewer {
         };
         let start_page = args.page.map(|p| p.saturating_sub(1));
         viewer.open_files_with(args.paths, start_page, None);
+        let automated = viewer.screenshot.is_some() || {
+            #[cfg(feature = "script")]
+            {
+                viewer.script.is_some()
+            }
+            #[cfg(not(feature = "script"))]
+            {
+                false
+            }
+        };
+        if !automated {
+            viewer.update_dialog.maybe_auto_check(&viewer.ctx);
+        }
         viewer
     }
 
@@ -921,6 +938,24 @@ impl Viewer {
         }
     }
 
+    fn handle_update_action(&mut self, ctx: &egui::Context, action: update_ui::Action) {
+        match action {
+            update_ui::Action::StartInstall(release) => {
+                let reopen: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.file_path().map(Path::to_path_buf)).collect();
+                self.update_dialog.start_install(ctx, *release, reopen);
+            }
+            update_ui::Action::Restart { exe, handoff_started } => {
+                self.read_aloud.close();
+                if !handoff_started {
+                    let reopen: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.file_path().map(Path::to_path_buf)).collect();
+                    let _ = k_pdf::update::relaunch(&exe, &reopen);
+                }
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     fn handle_ocr_dialog_action(&mut self, action: ocr_ui::Action) {
         match action {
             ocr_ui::Action::BrowseDir(dir) => {
@@ -1396,7 +1431,7 @@ impl Viewer {
     // ------------------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_in_app_open() || self.read_aloud.is_voices_open() {
+        if self.dialog.is_in_app_open() || self.read_aloud.is_voices_open() || self.update_dialog.is_open() {
             return;
         }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -1692,8 +1727,10 @@ impl Viewer {
         let has_doc = self.active_tab().is_some_and(|t| t.doc.is_some());
 
         let win_w = if with_window_buttons { titlebar::BUTTONS_WIDTH } else { 0.0 };
+        let badge_ver = self.update_dialog.available_badge().map(|r| r.version.to_string());
+        let badge_w = if badge_ver.is_some() { 116.0 } else { 0.0 };
         let more = if has_content { 38.0 } else { 0.0 };
-        let split = bar.right() - win_w - more;
+        let split = bar.right() - win_w - more - badge_w;
         let controls = Rect::from_min_max(bar.min, Pos2::new(split - 8.0, bar.bottom()));
         let available = controls.width();
         let level = (0..2).find(|&l| self.toolbar_widths[l].is_none_or(|w| w <= available)).unwrap_or(2);
@@ -1712,6 +1749,20 @@ impl Viewer {
                 } else if has_doc {
                     ui.add_space(4.0);
                     self.more_menu(ui, level);
+                }
+                if let Some(ver) = badge_ver {
+                    ui.add_space(4.0);
+                    let p = theme::palette(ui);
+                    let btn = egui::Button::new(egui::RichText::new(format!("Update v{ver}")).size(12.0).color(p.on_accent))
+                        .fill(p.accent)
+                        .corner_radius(egui::CornerRadius::same(12));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("A newer version of k-pdf is available — click to update in place")
+                        .clicked()
+                    {
+                        self.update_dialog.open(ui.ctx());
+                    }
                 }
             },
         );
@@ -2105,10 +2156,22 @@ impl Viewer {
             }
             if ui
                 .button("Read aloud voices…")
-                .on_hover_text("Download expressive neural voices (Supertonic 2, Piper VITS) or choose a custom voices folder")
+                .on_hover_text("Download expressive neural voices (Supertonic 2, Kokoro-82M, Piper VITS) or manage studio voices")
                 .clicked()
             {
                 self.read_aloud.open_voices_dialog();
+                ui.close();
+            }
+            let update_label = match self.update_dialog.available_badge() {
+                Some(rel) => format!("Update to v{}…", rel.version),
+                None => "Check for updates…".into(),
+            };
+            if ui
+                .button(update_label)
+                .on_hover_text("Check GitHub Releases and update k-pdf in place without uninstalling")
+                .clicked()
+            {
+                self.update_dialog.open(ui.ctx());
                 ui.close();
             }
             ui.separator();
@@ -2652,6 +2715,18 @@ impl eframe::App for Viewer {
         }
         if let Some(action) = self.read_aloud.show_voices_modal(&ctx, file_dialog_open) {
             self.handle_read_aloud_action(action);
+        }
+        if let Some(action) = self.update_dialog.poll() {
+            self.handle_update_action(&ctx, action);
+        }
+        let unsaved_names: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.is_modified())
+            .map(|t| t.doc_name())
+            .collect();
+        if let Some(action) = self.update_dialog.show(&ctx, &unsaved_names) {
+            self.handle_update_action(&ctx, action);
         }
         self.unsaved_prompt(&ctx);
         self.overwrite_prompt(&ctx);

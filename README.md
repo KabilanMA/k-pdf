@@ -137,6 +137,7 @@ Click any feature to see how it works in the [guide](https://kabilanma.github.io
 - **Compress** — make files smaller losslessly (merging duplicates, recompressing streams, optimizing JPEGs), or shrink photos and raster images with a choice of quality (**High** 300 DPI, **Medium** 150 DPI, **Low** 96 DPI, or **Custom** DPI & JPEG quality) while keeping text, vectors, masks, links and forms razor-sharp.
 - **Undo and redo** everything, and save when you're ready.
 - **Dark pages for reading** — the moon button turns pages dark: light text on a soft dark gray, with diagrams and colors kept recognizable (a light-blue box becomes a dark-blue one). Photos keep their real colors.
+- **Automatic in-place updates** — k-pdf checks GitHub Releases automatically in the background (or via **Check for updates…** in the ⋯ menu / `k-pdf-cli update`), verifies SHA-256 checksums, replaces the installed app cleanly in place on Linux, Windows, and macOS without uninstalling (preserving all settings, reading positions, OCR models, and voices), and restarts with your open tabs.
 - **Light and dark themes** that follow your system.
 
 It starts in a fraction of a second and uses little memory, even with large documents.
