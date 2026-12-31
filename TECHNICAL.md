@@ -26,7 +26,13 @@ The core reader depends only on `flate2` (with the pure-Rust zlib-rs backend, ab
 - **Fonts:** embedded TrueType, OpenType, CFF (Type1C and CID-keyed; old `dotsection` hints, which ttf-parser rejects, are rewritten as no-ops the first time a glyph fails, see `render/cff_fix.rs`), classic Type 1 (eexec, flex, `seac`) and Type 3. Non-embedded fonts are replaced by a similar system font, stretched to the PDF's glyph widths. The standard 14 fonts use Adobe's built-in metrics when a PDF doesn't list widths.
 - **Pages:** form XObjects, annotation appearance streams (with a background/border fallback for form fields that have none), optional content (hidden layers), `/Rotate` and `/CropBox`
 - **Desktop viewer** (`viewer/`, using egui):
-  - Opens files via a dialog, drag-and-drop or the command line.
+  - Opens one or more files via a dialog, drag-and-drop or the command line (`k-pdf a.pdf b.pdf …`).
+  - Browser-style horizontal tabs (`viewer/src/tabs.rs`, `viewer/src/tab.rs`):
+    - Opening multiple PDFs at once (from the command line, multi-select in Ctrl+O, or dropping several files) opens each in its own tab across the top of the window; opening a file that is already open switches to its existing tab. When no files are open, the start screen shows without a tab bar.
+    - The tab bar doubles as the title bar on Linux and Windows (round window buttons on the right and guaranteed draggable space); the active tab blends smoothly into the toolbar below it, with a dot when there are unsaved changes, a spinner while loading or saving, and a close button (`×`).
+    - Tabs shrink smoothly as more files are opened and scroll horizontally (with `<` / `>` buttons and the mouse wheel) when many are open. Drag a tab to reorder it, middle-click or press Ctrl+W to close it, right-click for Close / Close other tabs / Close tabs to the right, click `+` (or Ctrl+T) for a new tab showing the start screen, and press Ctrl+Shift+T to reopen a closed file.
+    - Background tabs stay unloaded (`pending_path`) until first selected, so opening many files at once has the same startup time and memory as opening one. One shared worker pool (`Pool::activate` / `Pool::close`) serves the active tab while each tab keeps its own state (page order, edits, undo history, form values, comments, search, sidebar, scroll position and zoom). Rendered page textures share a global 256 MB LRU budget across all tabs, and total sidebar thumbnails are capped across background tabs.
+    - Closing a modified tab (or the window with several modified tabs) prompts for each modified tab in turn before closing.
   - A modern look:
     - dark and light themes, which follow the system setting or can be chosen in the "⋯" menu;
     - the desktop's own UI font when one is found (Adwaita Sans, Inter, Noto Sans, Cantarell, Segoe UI);
@@ -149,7 +155,7 @@ The release files are named after the version in `Cargo.toml` (`k-pdf-<version>-
 
 ```sh
 cargo build --release --workspace
-./target/release/k-pdf [file.pdf] [--page N]            # the application
+./target/release/k-pdf [file.pdf ...] [--page N]        # the application (each PDF in a tab)
 
 ./target/release/k-pdf-cli info   file.pdf
 ./target/release/k-pdf-cli text   file.pdf [--page N]
@@ -196,7 +202,13 @@ Viewer keys:
 
 | Keys | Action |
 |---|---|
-| Ctrl+O | Open a file |
+| Ctrl+O | Open one or more files (each PDF in a tab) |
+| Ctrl+T | New tab |
+| Ctrl+W | Close the current tab |
+| Ctrl+Shift+T | Reopen the last closed tab |
+| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / Ctrl+PageUp | Next / previous tab |
+| Alt+1 – Alt+8 / Alt+9 | Switch to tab 1–8 / last tab |
+| Middle-click / drag a tab | Close / reorder tabs |
 | PageUp / PageDown, ← / → | Previous / next page |
 | Home / End | First / last page |
 | ↑ / ↓, Space | Scroll |
@@ -408,7 +420,9 @@ The default build includes compression, which compiles two C libraries (libdefla
 | `src/render/cff_fix.rs` | Rewrites `dotsection` in CFF charstrings so ttf-parser draws those glyphs |
 | `src/render/type1.rs` | Type 1 font parser and charstring interpreter |
 | `src/main.rs` | Command-line tool |
-| `viewer/src/main.rs` | Desktop viewer UI |
+| `viewer/src/main.rs` | Desktop viewer shell: multi-tab coordination, toolbar, menus, shortcuts, global texture/thumbnail budgets |
+| `viewer/src/tab.rs` | Per-tab document state (pages, edits, forms, comments, search, zoom, scrolling, saving, printing, compression) |
+| `viewer/src/tabs.rs` | Horizontal browser-style tab bar (dynamic sizing, overflow scrolling, drag reordering, close and context menu) |
 | `viewer/src/worker.rs` | Viewer's background render threads (shared job queue) |
 | `viewer/src/positions.rs` | Where reading left off in each file, kept on disk between sessions |
 | `viewer/src/password.rs` | The password dialog, and the passwords given this session (used wherever a file is opened) |

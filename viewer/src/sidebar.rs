@@ -207,6 +207,24 @@ impl Sidebar {
         self.last_want.iter().any(|(p, _)| !self.thumbs.contains_key(p))
     }
 
+    /// Forgets the last thumbnail request so visible thumbnails that hadn't
+    /// finished rendering before switching tabs are requested again.
+    pub fn clear_pending(&mut self) {
+        self.last_want.clear();
+    }
+
+    /// Drops all cached thumbnails (used when dark pages change on an
+    /// inactive tab, or when freeing memory in background tabs).
+    pub fn clear_thumbs(&mut self) {
+        self.thumbs.clear();
+        self.last_want.clear();
+    }
+
+    /// Number of cached thumbnail textures held by this sidebar.
+    pub fn thumb_count(&self) -> usize {
+        self.thumbs.len()
+    }
+
     /// Drops a page's thumbnail so it is rendered again (after an edit).
     pub fn invalidate(&mut self, page: usize) {
         self.thumbs.remove(&page);

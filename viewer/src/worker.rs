@@ -98,8 +98,14 @@ struct State {
     /// Incremented on every open; replies from older documents are dropped.
     doc_id: u64,
     path: Option<PathBuf>,
+    /// Whether opening `path` should send `Reply::Opened` (false when
+    /// switching back to an already-open tab).
+    announce: bool,
     /// Documents opened alongside the main one, in the order added.
     added: Vec<PathBuf>,
+    /// Prefix of `added` already known to the UI (silently reopened when
+    /// switching tabs).
+    preloaded_added: usize,
     /// Unsaved edits of the main document (see `Document::set_overlay`),
     /// and a counter that changes whenever they do.
     overlay: Option<Arc<k_pdf::Changes>>,
@@ -141,7 +147,9 @@ impl Pool {
             state: Mutex::new(State {
                 doc_id: 0,
                 path: None,
+                announce: true,
                 added: Vec::new(),
+                preloaded_added: 0,
                 overlay: None,
                 overlay_version: 0,
                 dark: false,
@@ -170,9 +178,45 @@ impl Pool {
         let mut st = self.shared.state.lock().unwrap();
         st.doc_id += 1;
         st.path = Some(path);
+        st.announce = true;
         st.added.clear();
+        st.preloaded_added = 0;
         st.overlay = None;
         st.overlay_version += 1;
+        st.search = None;
+        st.jobs.clear();
+        self.shared.wake.notify_all();
+    }
+
+    /// Switches the pool to an already-opened tab's document without
+    /// announcing it again. Edits (`overlay`) and inserted files (`added`)
+    /// are restored silently; later [`add_document`](Self::add_document)
+    /// calls still announce as usual.
+    pub fn activate(&self, path: PathBuf, added: Vec<PathBuf>, overlay: Option<Arc<k_pdf::Changes>>, dark: bool) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.doc_id += 1;
+        st.path = Some(path);
+        st.announce = false;
+        st.preloaded_added = added.len();
+        st.added = added;
+        st.overlay = overlay;
+        st.overlay_version += 1;
+        st.dark = dark;
+        st.search = None;
+        st.jobs.clear();
+        self.shared.wake.notify_all();
+    }
+
+    /// Releases the open document and its renderers (used when switching to
+    /// an empty tab, an images tab, or when all tabs are closed).
+    pub fn close(&self) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.doc_id += 1;
+        st.path = None;
+        st.announce = false;
+        st.added.clear();
+        st.preloaded_added = 0;
+        st.overlay = None;
         st.search = None;
         st.jobs.clear();
         self.shared.wake.notify_all();
@@ -315,7 +359,7 @@ fn worker(index: usize, shared: &Shared, replies: &Sender<(u64, Reply)>, ctx: &e
 
     'documents: loop {
         // Wait until there is a (new) document to open.
-        let (id, path) = {
+        let (id, path, announce) = {
             let mut st = shared.state.lock().unwrap();
             while !st.closed && (st.path.is_none() || st.doc_id == my_id) {
                 st = shared.wake.wait(st).unwrap();
@@ -323,20 +367,20 @@ fn worker(index: usize, shared: &Shared, replies: &Sender<(u64, Reply)>, ctx: &e
             if st.closed {
                 return;
             }
-            (st.doc_id, st.path.clone().unwrap_or_default())
+            (st.doc_id, st.path.clone().unwrap_or_default(), st.announce)
         };
         my_id = id;
         let main = match open_document(&path) {
             Ok(v) => v,
             Err(e) => {
-                if index == 0 {
+                if index == 0 && announce {
                     send(id, if needs_password(&e) { Reply::NeedsPassword(path) } else { Reply::OpenFailed(path, e.to_string()) });
                 }
                 continue;
             }
         };
         // Thread 0 announces documents; the others just get ready.
-        if index == 0 {
+        if index == 0 && announce {
             send(id, Reply::Opened(Box::new(doc_info(&main.0, &main.1, path))));
         }
         let mut docs: Vec<Opened> = vec![Some(main)];
@@ -358,19 +402,24 @@ fn worker(index: usize, shared: &Shared, replies: &Sender<(u64, Reply)>, ctx: &e
                 }
             }
             // Open documents added since last time.
-            let added: Vec<PathBuf> = shared.state.lock().unwrap().added.iter().skip(docs.len() - 1).cloned().collect();
-            for path in added {
+            let start_added = docs.len() - 1;
+            let (added, preloaded) = {
+                let st = shared.state.lock().unwrap();
+                (st.added.iter().skip(start_added).cloned().collect::<Vec<_>>(), st.preloaded_added)
+            };
+            for (offset, path) in added.into_iter().enumerate() {
                 let first = page_total(&docs);
+                let announce_add = start_added + offset >= preloaded;
                 match open_document(&path) {
                     Ok((doc, pages)) => {
-                        if index == 0 {
+                        if index == 0 && announce_add {
                             let page_sizes = page_sizes(&doc, &pages);
                             send(id, Reply::Added { path, first, page_sizes });
                         }
                         docs.push(Some((doc, pages)));
                     }
                     Err(e) => {
-                        if index == 0 {
+                        if index == 0 && announce_add {
                             send(id, Reply::AddFailed(path, e.to_string(), needs_password(&e)));
                         }
                         docs.push(None);

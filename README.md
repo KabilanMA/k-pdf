@@ -115,6 +115,7 @@ Click any feature to see how it works in the [guide](https://kabilanma.github.io
 <br>
 
 - **Read** — smooth scrolling, page thumbnails, zoom, clickable links, and text you can select and copy.
+- **Work with several files in tabs** — open multiple PDFs at once (from the file chooser, by dropping them on the window, or from the command line) and switch between them in a horizontal browser-style tab bar. Drag tabs to reorder them, click **+** (or press Ctrl+T) for a new tab, middle-click or press Ctrl+W to close a tab, and press Ctrl+Shift+T to reopen one you closed. Background tabs load lazily when you switch to them, so opening many files uses no extra startup time or memory.
 - **Open password-protected PDFs** — k-pdf asks for the password (the eye button shows what you typed) and opens the file. Everything works as usual: read, search, edit, sign, print. Saving keeps the same password, so the file stays protected. Files that are only protected against changes open without asking.
 - **Find words** — Ctrl+F searches the whole document and highlights every match; Enter goes to the next. It also finds words in scanned pages, photos and pictures, which k-pdf reads with built-in text recognition (OCR), even when a page was scanned crooked, sideways or upside down. On scanned pages you can then select and copy the text too.
 - **Pick up where you left off** — a file opens at the page and spot where you stopped reading it last time, even after closing k-pdf.
@@ -156,7 +157,7 @@ Get the latest version from the [Releases page](../../releases/latest):
 
 ## Using k-pdf
 
-Open a PDF from the start screen, with **Ctrl+O** (**Cmd+O** on a Mac), or by dropping it onto the window. Dropping images turns them into the pages of a new PDF. The toolbar has the editing tools (**Edit text**, **Crop**, **Rotate**, **Redact**, **Form**, **Comment**), and the **⋯** menu has **Save as**, **Insert pages or images**, **Print**, **Compress**, document info and the theme.
+Open PDFs from the start screen, with **Ctrl+O** (**Cmd+O** on a Mac), or by dropping them onto the window—selecting or dropping several PDFs opens each in its own tab across the top. Dropping images turns them into the pages of a new PDF. The toolbar has the editing tools (**Edit text**, **Crop**, **Rotate**, **Redact**, **Form**, **Comment**), and the **⋯** menu has **Save as**, **Insert pages or images**, **Print**, **Compress**, document info and the theme.
 
 <details>
 <summary><b>Keyboard shortcuts</b></summary>
@@ -165,7 +166,12 @@ Open a PDF from the start screen, with **Ctrl+O** (**Cmd+O** on a Mac), or by dr
 
 | Shortcut | Action |
 |---|---|
-| Ctrl+O | Open a file |
+| Ctrl+O | Open one or more files (each PDF in a tab) |
+| Ctrl+T | New tab |
+| Ctrl+W | Close the current tab |
+| Ctrl+Shift+T | Reopen the last closed tab |
+| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / Ctrl+PageUp | Next / previous tab |
+| Alt+1 – Alt+8 / Alt+9 | Switch to tab 1–8 / last tab |
 | Ctrl+S | Save (asks before replacing the original) |
 | Ctrl+Shift+S | Save as |
 | Ctrl+F | Find words (also in scans and pictures) |
@@ -444,7 +450,7 @@ Planned work, roughly in order. Ideas and requests are welcome in the [issues](.
 - [ ] Two pages side by side, and one page at a time
 
 **Reading**
-- [ ] Several documents open at once, in tabs
+- [x] Several documents open at once, in tabs
 - [ ] Selecting text across pages
 - [ ] Right-to-left and Chinese, Japanese and Korean text, and finding words in scans in more languages
 - [ ] Screen reader support and reading aloud

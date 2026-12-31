@@ -31,13 +31,14 @@ VIEWER = os.path.join(ROOT, "target", "script", "release", "k-pdf")
 
 START = "move 600 400\nwait 30\npause 300\n"
 # Switches to the light theme through the ⋯ menu (document views).
-LIGHT_DOC = "click 875 23\nwait 10\npause 300\nclick 729 538\nwait 5\nclick 300 787\nwait 10\npause 300\n"
+LIGHT_DOC = "click 978 59\nwait 10\npause 300\nclick 830 574\nwait 5\nclick 300 787\nwait 10\npause 300\n"
 
 SCENES = {
     # name: (files, steps, light prefix or None when the view has no theme menu)
     "start": ([], "wait 20\npause 300\nshot {shot}\n", None),
     "password": (["locked.pdf"], START + "text secret\nwait 5\nshot {shot}\n", None),
     "read": (["streams.pdf"], START + "shot {shot}\n", LIGHT_DOC),
+    "tabs": (["streams.pdf", "signup.pdf", "notes.pdf"], START + "shot {shot}\n", LIGHT_DOC),
     "sections": (["streams.pdf"], START + "click 103 69\nwait 10\npause 300\nmove 600 400\nwait 5\nshot {shot}\n", LIGHT_DOC),
     "search": (["streams.pdf"], START + "key ctrl+f\nwait 5\ntext stream\nwait 10\npause 1500\nshot {shot}\n", LIGHT_DOC),
     "highlight": (["streams.pdf"], START + """

@@ -31,7 +31,7 @@ pub fn drag_area(ui: &mut egui::Ui, rect: Rect) {
     if NATIVE {
         return;
     }
-    let response = ui.interact(rect, Id::new("titlebar-drag"), Sense::click_and_drag());
+    let response = ui.interact(rect, ui.id().with("titlebar-drag"), Sense::click_and_drag());
     if response.double_clicked() {
         let maximized = is_maximized(ui.ctx());
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));

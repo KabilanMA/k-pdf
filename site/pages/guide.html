@@ -6,6 +6,7 @@
       <h2>Getting started</h2>
       <a href="#install">Install</a>
       <a href="#open">Open a file</a>
+      <a href="#tabs">Tabs</a>
       <a href="#toolbar">The toolbar</a>
       <h2>Reading</h2>
       <a href="#reading">Read and move around</a>
@@ -91,6 +92,18 @@ cd k-pdf-*-linux-x86_64
       </ul>
       <p>You can also drop files anywhere on the window, press <kbd>Ctrl</kbd>+<kbd>O</kbd>, or use the folder button at the top left.</p>
       {{shot:start|The start screen offers to open a file or to create a form.}}
+    </section>
+
+    <section id="tabs">
+      <h2>Work with multiple files in tabs</h2>
+      <p>Open several PDFs at once from the file chooser (<kbd>Ctrl</kbd>+<kbd>O</kbd>), by dropping them on the window, or from the command line (<code>k-pdf a.pdf b.pdf</code>). Each file opens in its own horizontal tab across the top of the window, like a web browser:</p>
+      <ul>
+        <li>Click a tab to switch to it, or use <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> (<kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd> jumps straight to a tab).</li>
+        <li>Click <strong>+</strong> or press <kbd>Ctrl</kbd>+<kbd>T</kbd> to open a new tab; drag a tab left or right to reorder it.</li>
+        <li>Click <strong>×</strong>, middle-click a tab, or press <kbd>Ctrl</kbd>+<kbd>W</kbd> to close it. Right-click a tab to close other tabs or tabs to the right, and press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> to reopen a tab you closed.</li>
+        <li>A blue dot on a tab means it has unsaved changes. Background tabs load only when you switch to them, so opening many files stays fast and light on memory.</li>
+      </ul>
+      {{shot:tabs|Several PDFs open side by side in horizontal browser-style tabs.}}
     </section>
 
     <section id="toolbar">
@@ -318,7 +331,12 @@ cd k-pdf-*-linux-x86_64
       <div class="table-wrap"><table>
         <thead><tr><th>Shortcut</th><th>Action</th></tr></thead>
         <tbody>
-          <tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Open a file</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Open one or more files (each PDF in a tab)</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>T</kbd></td><td>New tab</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td><td>Close the current tab</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></td><td>Reopen the last closed tab</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Next / previous tab</td></tr>
+          <tr><td><kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>8</kbd> / <kbd>Alt</kbd>+<kbd>9</kbd></td><td>Switch to tab 1–8 / last tab</td></tr>
           <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save</td></tr>
           <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td><td>Save as</td></tr>
           <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find words (also in scans and pictures)</td></tr>

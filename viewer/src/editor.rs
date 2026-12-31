@@ -31,6 +31,14 @@ pub enum Event {
     Failed(String),
 }
 
+/// Fonts loaded into egui for Edit mode, shared across all open tabs so
+/// switching tabs keeps every installed typeface available.
+#[derive(Default)]
+pub struct FontCache {
+    fonts: ScreenFonts,
+    families: Option<Vec<String>>,
+}
+
 #[derive(Default)]
 pub struct Editor {
     /// The open file, with the edits so far applied as an overlay.
@@ -41,8 +49,6 @@ pub struct Editor {
     session: Option<Session>,
     /// What was just applied, shown until the page has been re-rendered.
     preview: Option<Session>,
-    fonts: ScreenFonts,
-    families: Option<Vec<String>>,
 }
 
 /// A block being edited.
@@ -74,9 +80,7 @@ struct Session {
 impl Editor {
     /// Starts over with a newly opened file.
     pub fn open(&mut self, path: &Path) {
-        let fonts = std::mem::take(&mut self.fonts);
-        let families = self.families.take();
-        *self = Editor { doc: crate::password::open(path).ok(), fonts, families, ..Editor::default() };
+        *self = Editor { doc: crate::password::open(path).ok(), ..Editor::default() };
     }
 
     pub fn changes(&self) -> &Changes {
@@ -295,8 +299,8 @@ impl Editor {
 
     /// Draws edit mode over a page (`page` indexes the open file's pages)
     /// shown at `rect` with `zoom`. Returns what happened.
-    pub fn show_page(&mut self, ui: &mut egui::Ui, page: usize, rect: Rect, zoom: f32) -> Option<Event> {
-        self.fonts.prepare(ui.ctx());
+    pub fn show_page(&mut self, ui: &mut egui::Ui, page: usize, rect: Rect, zoom: f32, cache: &mut FontCache) -> Option<Event> {
+        cache.fonts.prepare(ui.ctx());
         let to_screen = |x: f32, y: f32| rect.min + Vec2::new(x, y) * zoom;
         let to_page = |p: Pos2| ((p - rect.min) / zoom).to_pos2();
 
@@ -304,7 +308,7 @@ impl Editor {
             && preview.page == page
         {
             draw_cover(ui, &preview, &to_screen, zoom);
-            let job = self.fonts.layout_job(&preview.text, &preview.styles, &preview, zoom);
+            let job = cache.fonts.layout_job(&preview.text, &preview.styles, &preview, zoom);
             let galley = ui.fonts_mut(|f| f.layout_job(job));
             let top = to_screen(preview.left, preview.first_baseline) - Vec2::new(0.0, ascent(&preview) * zoom);
             ui.painter().galley(top, galley, Color32::BLACK);
@@ -312,7 +316,7 @@ impl Editor {
 
         let editing_here = self.session.as_ref().is_some_and(|s| s.page == page);
         if editing_here {
-            return self.show_session(ui, &to_screen, zoom);
+            return self.show_session(ui, &to_screen, zoom, cache);
         }
         if self.session.is_some() {
             return None; // editing on another page
@@ -459,10 +463,11 @@ impl Editor {
         ui: &mut egui::Ui,
         to_screen: &dyn Fn(f32, f32) -> Pos2,
         zoom: f32,
+        cache: &mut FontCache,
     ) -> Option<Event> {
         let ctx = ui.ctx().clone();
         let id = Id::new("pdf-text-editor");
-        let families = self.families.get_or_insert_with(k_pdf::edit::fonts::system_font_families).clone();
+        let families = cache.families.get_or_insert_with(k_pdf::edit::fonts::system_font_families).clone();
         let page_families: Vec<String> = self
             .session
             .as_ref()
@@ -482,7 +487,7 @@ impl Editor {
         let wrap_width = if s.wrap { s.width * zoom } else { f32::INFINITY };
         let before_text = s.text.clone();
         let before_styles = s.styles.clone();
-        let fonts = &mut self.fonts;
+        let fonts = &mut cache.fonts;
         let session_view = s.clone();
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
             let styles = restyle(&before_text, &before_styles, buf.as_str(), &session_view.typing);
