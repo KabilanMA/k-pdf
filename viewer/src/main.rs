@@ -1485,8 +1485,8 @@ impl Viewer {
 
         // Text selection.
         let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-        if copy && let Some(text) = tab.selected_text() {
-            ctx.copy_text(text);
+        if copy {
+            tab.copy_selection(ctx, &self.pool);
         }
         if pressed(Modifiers::COMMAND, Key::A) && !tab.order.is_empty() {
             let page = tab.order[tab.current_page.min(tab.order.len() - 1)];
@@ -1494,6 +1494,7 @@ impl Viewer {
         }
         if pressed(Modifiers::NONE, Key::Escape) {
             tab.selection = None;
+            tab.copy_pending = false;
         }
         for (key, m) in [
             (Key::ArrowLeft, Move::Left),

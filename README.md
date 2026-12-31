@@ -114,7 +114,7 @@ Click any feature to see how it works in the [guide](https://kabilanma.github.io
 
 <br>
 
-- **Read** — smooth scrolling, page thumbnails, zoom, clickable links, and text you can select and copy.
+- **Read** — smooth scrolling, page thumbnails, zoom, clickable links, and text you can select and copy across pages.
 - **Work with several files in tabs** — open multiple PDFs at once (from the file chooser, by dropping them on the window, or from the command line) and switch between them in a horizontal browser-style tab bar. Drag tabs to reorder them, click **+** (or press Ctrl+T) for a new tab, middle-click or press Ctrl+W to close a tab, and press Ctrl+Shift+T to reopen one you closed. Background tabs load lazily when you switch to them, so opening many files uses no extra startup time or memory.
 - **Open password-protected PDFs** — k-pdf asks for the password (the eye button shows what you typed) and opens the file. Everything works as usual: read, search, edit, sign, print. Saving keeps the same password, so the file stays protected. Files that are only protected against changes open without asking.
 - **Find words** — Ctrl+F searches the whole document and highlights every match; Enter goes to the next. It also finds words in scanned pages, photos and pictures, which k-pdf reads with built-in text recognition (OCR), even when a page was scanned crooked, sideways or upside down. On scanned pages you can then select and copy the text too.
@@ -451,7 +451,7 @@ Planned work, roughly in order. Ideas and requests are welcome in the [issues](.
 
 **Reading**
 - [x] Several documents open at once, in tabs
-- [ ] Selecting text across pages
+- [x] Selecting text across pages
 - [ ] Right-to-left and Chinese, Japanese and Korean text, and finding words in scans in more languages
 - [ ] Screen reader support and reading aloud
 - [ ] More accurate colors (color profiles and smooth gradients)

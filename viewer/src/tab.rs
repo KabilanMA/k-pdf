@@ -15,7 +15,7 @@ use eframe::egui::{self, Color32, CursorIcon, Key, Pos2, Rect, Sense, Vec2};
 use k_pdf::{Link, LinkTarget, TextChar};
 
 use crate::icons::{self, Icon};
-use crate::selection::{Move, Selection};
+use crate::selection::{Caret, CaretStep, Move, Selection};
 use crate::worker::{DocInfo, Pool, Reply};
 use crate::{comments, compress, crop, editor, fields, form, images, links, password, positions, print, redact, rotate, search, selection, sidebar, signature, tabs, theme, titlebar};
 
@@ -317,6 +317,9 @@ pub struct Tab {
     pub dragging: bool,
     /// Ctrl+A was pressed before this page's text arrived.
     pub select_all_pending: Option<usize>,
+    /// Ctrl+C was pressed while some pages of a multi-page selection were
+    /// still having their text extracted.
+    pub copy_pending: bool,
 
     pub current_page: usize,
     pub page_input: String,
@@ -405,6 +408,7 @@ impl Tab {
             selection: None,
             dragging: false,
             select_all_pending: None,
+            copy_pending: false,
             current_page: 0,
             page_input: String::new(),
             pending_offset: None,
@@ -891,8 +895,11 @@ impl Tab {
         if self.search.query.is_some() {
             self.search.dirty = true;
         }
-        if self.selection.is_some_and(|s| page.is_none_or(|p| self.sources.get(s.page) == Some(&(0, p)))) {
+        if self.selection.is_some_and(|s| {
+            page.is_none_or(|p| s.pages(&self.order).iter().any(|&k| self.sources.get(k) == Some(&(0, p))))
+        }) {
             self.selection = None;
+            self.copy_pending = false;
         }
         self.last_want = (Vec::new(), 0.0);
     }
@@ -1039,22 +1046,36 @@ impl Tab {
 
     fn mark_selection_for_redaction(&mut self) {
         let Some(sel) = self.selection.filter(|s| !s.is_empty()) else { return };
-        let Some(&(0, page)) = self.sources.get(sel.page) else {
-            self.redact.message = Some("pages inserted from other files can't be redacted until the file is saved".into());
+        let mut marks = Vec::new();
+        let mut marked_pages = HashSet::new();
+        let mut skipped_inserted = false;
+        for key in sel.pages(&self.order) {
+            let Some(&(0, page)) = self.sources.get(key) else {
+                skipped_inserted = true;
+                continue;
+            };
+            let Some(chars) = self.chars.get(&key) else { continue };
+            let Some(range) = sel.range_on(key, chars.len(), &self.order) else { continue };
+            for rect in selection::highlight_rects(chars, range) {
+                marks.push(redact::Mark { page, rect: rect.expand(0.5) });
+                marked_pages.insert(page);
+            }
+        }
+        if marks.is_empty() {
+            if skipped_inserted {
+                self.redact.message = Some("pages inserted from other files can't be redacted until the file is saved".into());
+            }
             return;
-        };
-        let Some(chars) = self.chars.get(&sel.page) else { return };
-        let marks: Vec<redact::Mark> = selection::highlight_rects(chars, sel.range())
-            .into_iter()
-            .map(|rect| redact::Mark { page, rect: rect.expand(0.5) })
-            .collect();
+        }
         let lines = marks.len();
+        let page_count = marked_pages.len();
         let new = self.redact.add(marks);
-        self.redact.message = Some(match (lines, new) {
-            (0, _) => return,
-            (_, 0) => "the selected text was already marked".into(),
-            (1, _) => "marked the selected text — Apply redacts it".into(),
-            (n, _) => format!("marked the selected text ({n} lines) — Apply redacts it"),
+        self.redact.message = Some(match (lines, new, page_count) {
+            (0, _, _) => return,
+            (_, 0, _) => "the selected text was already marked".into(),
+            (1, _, _) => "marked the selected text — Apply redacts it".into(),
+            (n, _, p) if p > 1 => format!("marked the selected text ({n} lines across {p} pages) — Apply redacts it"),
+            (n, _, _) => format!("marked the selected text ({n} lines) — Apply redacts it"),
         });
     }
 
@@ -1198,19 +1219,34 @@ impl Tab {
 
     pub fn highlight_selection(&mut self, color: [u8; 3], comment: bool, pool: &Pool) {
         let Some(sel) = self.selection.filter(|s| !s.is_empty()) else { return };
-        let Some(&(0, page)) = self.sources.get(sel.page) else {
-            self.error = Some("Pages inserted from other files can't be highlighted yet.".into());
+        let mut page_areas: Vec<(usize, Vec<[f32; 4]>)> = Vec::new();
+        let mut skipped_inserted = false;
+        for key in sel.pages(&self.order) {
+            let Some(&(0, page)) = self.sources.get(key) else {
+                skipped_inserted = true;
+                continue;
+            };
+            let Some(chars) = self.chars.get(&key) else { continue };
+            let Some(range) = sel.range_on(key, chars.len(), &self.order) else { continue };
+            let areas: Vec<[f32; 4]> = selection::highlight_rects(chars, range)
+                .iter()
+                .map(|r| [r.left(), r.top(), r.right(), r.bottom()])
+                .collect();
+            if !areas.is_empty() {
+                page_areas.push((page, areas));
+            }
+        }
+        if page_areas.is_empty() {
+            if skipped_inserted {
+                self.error = Some("Pages inserted from other files can't be highlighted yet.".into());
+            }
             return;
-        };
-        let Some(chars) = self.chars.get(&sel.page) else { return };
-        let areas: Vec<[f32; 4]> = selection::highlight_rects(chars, sel.range())
-            .iter()
-            .map(|r| [r.left(), r.top(), r.right(), r.bottom()])
-            .collect();
-        if comment {
+        }
+        if comment && page_areas.len() == 1 {
+            let (page, areas) = &page_areas[0];
             let existing = self
                 .comments
-                .on_page(&self.editor, page)
+                .on_page(&self.editor, *page)
                 .iter()
                 .rev()
                 .find(|c| {
@@ -1223,6 +1259,7 @@ impl Tab {
                 .cloned();
             if let Some(c) = existing {
                 self.selection = None;
+                self.copy_pending = false;
                 self.close_comment(pool);
                 let before = self.editor.changes().clone();
                 self.comments.start(&c, before, false, true);
@@ -1231,14 +1268,26 @@ impl Tab {
         }
         let author = comments::author();
         let added = self.editor.annotate(|doc, changes| {
-            k_pdf::edit::annotate::add_highlight(doc, page, &areas, color, "", &author, changes)
+            let mut first = None;
+            for (page, areas) in &page_areas {
+                let id = k_pdf::edit::annotate::add_highlight(doc, *page, areas, color, "", &author, changes)?;
+                if first.is_none() {
+                    first = Some((*page, id));
+                }
+            }
+            Ok(first.expect("page_areas is non-empty"))
         });
         match added {
-            Ok((before, id)) => {
+            Ok((before, (first_page, first_id))) => {
                 self.comments.color = color;
-                self.annotations_changed(page, pool);
+                self.comments.invalidate();
+                pool.set_overlay(Arc::new(self.editor.changes().clone()));
+                for &(page, _) in &page_areas {
+                    self.refresh_pages(Some(page));
+                }
                 self.selection = None;
-                match self.comments.find(&self.editor, page, id).filter(|_| comment) {
+                self.copy_pending = false;
+                match self.comments.find(&self.editor, first_page, first_id).filter(|_| comment) {
                     Some(c) => self.comments.start(&c, before, true, true),
                     None => self.record(Undo::Text(before)),
                 }
@@ -1629,7 +1678,7 @@ impl Tab {
                     self.links.insert(page, links);
                     if self.select_all_pending == Some(page) {
                         self.select_all_pending = None;
-                        self.selection = Some(Selection { page, anchor: 0, focus: chars.len() });
+                        self.selection = Some(Selection::single(page, 0, chars.len()));
                     }
                     let chars = if chars.iter().any(|c| c.rect.is_some()) {
                         chars
@@ -1642,6 +1691,12 @@ impl Tab {
                         chars
                     };
                     self.chars.insert(page, chars);
+                    if self.copy_pending && self.all_selected_chars_loaded() {
+                        self.copy_pending = false;
+                        if let Some(text) = self.selected_text() {
+                            ctx.copy_text(text);
+                        }
+                    }
                 }
                 Reply::Found { page, id, matches, images } => {
                     if id == self.search.id {
@@ -1813,13 +1868,47 @@ impl Tab {
 
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection.filter(|s| !s.is_empty())?;
-        let chars = self.chars.get(&sel.page)?;
-        Some(selection::selected_text(chars, sel.range())).filter(|t| !t.is_empty())
+        let mut parts = Vec::new();
+        for page in sel.pages(&self.order) {
+            let Some(chars) = self.chars.get(&page) else { continue };
+            let Some(range) = sel.range_on(page, chars.len(), &self.order) else { continue };
+            let part = selection::selected_text(chars, range);
+            if !part.is_empty() {
+                parts.push(part);
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
+    fn all_selected_chars_loaded(&self) -> bool {
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else { return true };
+        sel.pages(&self.order).iter().all(|p| self.chars.contains_key(p))
+    }
+
+    /// Copies the selection across all spanned pages, waiting briefly if any
+    /// middle pages' text is still being extracted.
+    pub fn copy_selection(&mut self, ctx: &egui::Context, pool: &Pool) {
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else { return };
+        let pages = sel.pages(&self.order);
+        let mut missing = false;
+        for page in pages {
+            if !self.chars.contains_key(&page) {
+                self.request_chars(page, pool);
+                missing = true;
+            }
+        }
+        if missing {
+            self.copy_pending = true;
+        } else if let Some(text) = self.selected_text() {
+            self.copy_pending = false;
+            ctx.copy_text(text);
+        }
     }
 
     pub fn select_all(&mut self, page: usize, pool: &Pool) {
+        self.copy_pending = false;
         match self.chars.get(&page) {
-            Some(chars) => self.selection = Some(Selection { page, anchor: 0, focus: chars.len() }),
+            Some(chars) => self.selection = Some(Selection::single(page, 0, chars.len())),
             None => {
                 self.select_all_pending = Some(page);
                 self.request_chars(page, pool);
@@ -1828,14 +1917,64 @@ impl Tab {
     }
 
     pub fn extend_selection(&mut self, m: Move, pool: &Pool) {
-        let page = self.selection.map_or_else(|| self.order.get(self.current_page).copied().unwrap_or(0), |s| s.page);
+        let page = self
+            .selection
+            .map_or_else(|| self.order.get(self.current_page).copied().unwrap_or(0), |s| s.focus.page);
         let Some(chars) = self.chars.get(&page) else {
             self.request_chars(page, pool);
             return;
         };
-        let mut sel = self.selection.unwrap_or(Selection { page, anchor: 0, focus: 0 });
-        sel.focus = selection::move_caret(chars, sel.focus, m);
+        let mut sel = self.selection.unwrap_or_else(|| Selection::single(page, 0, 0));
+        match selection::step_caret(chars, sel.focus.offset, m) {
+            CaretStep::Same(offset) => sel.focus.offset = offset,
+            CaretStep::PrevPage(x_bits) => {
+                let pos = self.position_of(page);
+                for prev_pos in (0..pos).rev() {
+                    let prev_page = self.order[prev_pos];
+                    let Some(prev_chars) = self.chars.get(&prev_page) else {
+                        self.request_chars(prev_page, pool);
+                        return;
+                    };
+                    if prev_chars.is_empty() {
+                        continue;
+                    }
+                    sel.focus = Caret { page: prev_page, offset: selection::land_on_page(prev_chars, false, x_bits) };
+                    self.ensure_position_visible(prev_pos);
+                    break;
+                }
+            }
+            CaretStep::NextPage(x_bits) => {
+                let pos = self.position_of(page);
+                for next_pos in (pos + 1)..self.order.len() {
+                    let next_page = self.order[next_pos];
+                    let Some(next_chars) = self.chars.get(&next_page) else {
+                        self.request_chars(next_page, pool);
+                        return;
+                    };
+                    if next_chars.is_empty() {
+                        continue;
+                    }
+                    sel.focus = Caret { page: next_page, offset: selection::land_on_page(next_chars, true, x_bits) };
+                    self.ensure_position_visible(next_pos);
+                    break;
+                }
+            }
+        }
+        self.copy_pending = false;
         self.selection = Some(sel);
+    }
+
+    /// Scrolls gently to bring page at `pos` into view when keyboard selection
+    /// crosses a page boundary.
+    fn ensure_position_visible(&mut self, pos: usize) {
+        let Some(doc) = &self.doc else { return };
+        let (tops, _) = self.layout();
+        let Some(&top) = tops.get(pos) else { return };
+        let height = doc.page_sizes[self.order[pos]].y * self.zoom;
+        let offset = self.pending_offset.unwrap_or(self.last_offset);
+        if top + height < offset.y + MARGIN || top > offset.y + self.viewport_size.y - MARGIN {
+            self.go_to_page(pos);
+        }
     }
 
     pub fn follow_link(&mut self, ctx: &egui::Context, target: &LinkTarget) {
@@ -2109,7 +2248,13 @@ impl Tab {
                 "Edit text — click text to edit it, or an empty spot to add text"
             });
         } else if let Some(text) = self.selected_text() {
-            ui.label(format!("{} characters selected — Ctrl+C to copy", text.chars().count()));
+            let chars = text.chars().count();
+            let pages = self.selection.map_or(1, |s| s.pages(&self.order).len());
+            if pages > 1 {
+                ui.label(format!("{chars} characters selected across {pages} pages — Ctrl+C to copy"));
+            } else {
+                ui.label(format!("{chars} characters selected — Ctrl+C to copy"));
+            }
         } else if self.is_modified() {
             ui.label(if self.pages_modified() || self.editor.is_modified() {
                 "Unsaved changes — Ctrl+S to save, Ctrl+Z to undo"
@@ -2267,9 +2412,9 @@ impl Tab {
                     }
                 }
                 if let (Some(sel), Some(chars)) = (self.selection, self.chars.get(&page))
-                    && sel.page == page
+                    && let Some(range) = sel.range_on(page, chars.len(), &self.order)
                 {
-                    for r in selection::highlight_rects(chars, sel.range()) {
+                    for r in selection::highlight_rects(chars, range) {
                         let r = Rect::from_min_max(rect.min + r.min.to_vec2() * zoom, rect.min + r.max.to_vec2() * zoom);
                         painter.rect_filled(r.expand(0.5), 1.0, SELECTION_COLOR);
                         if !self.dragging && anchors.selection.is_none() {
@@ -2476,16 +2621,20 @@ impl Tab {
         let Some(p) = response.interact_pointer_pos().or(response.hover_pos()) else { return };
 
         if pressed && response.contains_pointer() {
+            self.copy_pending = false;
             match page_at(p) {
                 Some((i, rect)) => match self.chars.get(&i) {
                     Some(chars) => {
                         let caret = selection::caret_at(chars, to_page(rect, p)).unwrap_or(0);
                         match self.selection {
-                            Some(mut sel) if shift && sel.page == i => {
-                                sel.focus = caret;
+                            Some(mut sel) if shift => {
+                                sel.focus = Caret { page: i, offset: caret };
                                 self.selection = Some(sel);
+                                for key in sel.pages(&self.order) {
+                                    self.request_chars(key, pool);
+                                }
                             }
-                            _ => self.selection = Some(Selection { page: i, anchor: caret, focus: caret }),
+                            _ => self.selection = Some(Selection::single(i, caret, caret)),
                         }
                         self.dragging = true;
                     }
@@ -2504,20 +2653,42 @@ impl Tab {
         {
             let at = caret.min(chars.len().saturating_sub(1));
             let range = if clicks == 3 { selection::line_at(chars, at) } else { selection::word_at(chars, at) };
-            self.selection = Some(Selection { page: i, anchor: range.start, focus: range.end });
+            self.copy_pending = false;
+            self.selection = Some(Selection::single(i, range.start, range.end));
             self.dragging = false;
         }
 
         if self.dragging {
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.dragging = false;
-            } else if let Some(mut sel) = self.selection
-                && let Some((_, rect)) = visible.iter().find(|(i, _)| *i == sel.page)
-                && let Some(chars) = self.chars.get(&sel.page)
-                && let Some(caret) = selection::caret_at(chars, to_page(*rect, p))
-            {
-                sel.focus = caret;
-                self.selection = Some(sel);
+            } else if let Some(mut sel) = self.selection {
+                // Target the page under the pointer, or the visible page
+                // closest vertically (when dragging through a gap, margin,
+                // or past the top/bottom edge while autoscrolling).
+                let target = page_at(p).or_else(|| {
+                    visible
+                        .iter()
+                        .min_by(|(_, a), (_, b)| {
+                            let da = (a.top() - p.y).max(p.y - a.bottom()).max(0.0);
+                            let db = (b.top() - p.y).max(p.y - b.bottom()).max(0.0);
+                            da.total_cmp(&db)
+                        })
+                        .copied()
+                });
+                if let Some((target_page, rect)) = target {
+                    if let Some(chars) = self.chars.get(&target_page) {
+                        let offset = selection::caret_at(chars, to_page(rect, p)).unwrap_or(0);
+                        sel.focus = Caret { page: target_page, offset };
+                        self.selection = Some(sel);
+                        if sel.is_multi_page() {
+                            for key in sel.pages(&self.order) {
+                                self.request_chars(key, pool);
+                            }
+                        }
+                    } else {
+                        self.request_chars(target_page, pool);
+                    }
+                }
             }
         }
     }
@@ -2563,8 +2734,14 @@ impl Tab {
             pool.want_pages(&want, scale);
         }
 
-        let selected = self.selection.map(|s| s.page);
-        let keep_text = |p: &usize| order.contains(p) || selected == Some(*p);
+        let selected_pages: HashSet<usize> = self
+            .selection
+            .map(|s| s.pages(&self.order).into_iter().collect())
+            .unwrap_or_default();
+        for &p in &selected_pages {
+            self.request_chars(p, pool);
+        }
+        let keep_text = |p: &usize| order.contains(p) || selected_pages.contains(p);
         self.chars.retain(|p, _| keep_text(p));
         self.chars_requested.retain(keep_text);
         order

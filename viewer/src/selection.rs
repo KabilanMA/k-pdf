@@ -1,30 +1,88 @@
-//! Text selection on a page: hit-testing, word/line ranges and caret
-//! movement over the positioned characters from `TextExtractor`.
+//! Text selection across one or more pages: hit-testing, word/line ranges,
+//! multi-page ranges and caret movement over the positioned characters from
+//! `TextExtractor`.
 //!
-//! Positions are *carets*: caret `i` sits before character `i`, so a
-//! selection is the character range `min(anchor, focus)..max(anchor, focus)`.
+//! Positions are *carets*: `(page, offset)` sits before character `offset` on
+//! `page` (a page key). Ordering across pages follows the viewer's current
+//! `order` (on-screen position → page key).
 
 use std::ops::Range;
 
 use eframe::egui::{Pos2, Rect};
 use k_pdf::TextChar;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Selection {
+/// A caret position on a specific page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caret {
+    /// Page key (stable across reordering).
     pub page: usize,
+    /// Character offset within that page's `TextChar` slice (`0..=chars.len()`).
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
     /// Where the selection started (stays fixed while extending).
-    pub anchor: usize,
+    pub anchor: Caret,
     /// The moving end.
-    pub focus: usize,
+    pub focus: Caret,
 }
 
 impl Selection {
-    pub fn range(&self) -> Range<usize> {
-        self.anchor.min(self.focus)..self.anchor.max(self.focus)
+    /// A selection on a single page.
+    pub fn single(page: usize, anchor: usize, focus: usize) -> Selection {
+        Selection { anchor: Caret { page, offset: anchor }, focus: Caret { page, offset: focus } }
     }
 
     pub fn is_empty(&self) -> bool {
         self.anchor == self.focus
+    }
+
+    /// Returns `(start, end, start_pos, end_pos)` ordered by on-screen
+    /// position in `order`, then character offset. Returns `None` if either
+    /// endpoint's page is no longer in `order`.
+    pub fn ordered(&self, order: &[usize]) -> Option<(Caret, Caret, usize, usize)> {
+        let a_pos = order.iter().position(|&k| k == self.anchor.page)?;
+        let f_pos = order.iter().position(|&k| k == self.focus.page)?;
+        if (a_pos, self.anchor.offset) <= (f_pos, self.focus.offset) {
+            Some((self.anchor, self.focus, a_pos, f_pos))
+        } else {
+            Some((self.focus, self.anchor, f_pos, a_pos))
+        }
+    }
+
+    /// All page keys spanned by this selection, in on-screen order.
+    pub fn pages(&self, order: &[usize]) -> Vec<usize> {
+        let Some((_, _, start_pos, end_pos)) = self.ordered(order) else { return Vec::new() };
+        order[start_pos..=end_pos].to_vec()
+    }
+
+    /// Selected character range on `page` (whose text has `char_len` items),
+    /// or `None` if `page` is outside the selection or the range is empty.
+    pub fn range_on(&self, page: usize, char_len: usize, order: &[usize]) -> Option<Range<usize>> {
+        if self.is_empty() {
+            return None;
+        }
+        let (start, end, start_pos, end_pos) = self.ordered(order)?;
+        let pos = order.iter().position(|&k| k == page)?;
+        if pos < start_pos || pos > end_pos {
+            return None;
+        }
+        let range = if start_pos == end_pos {
+            start.offset.min(char_len)..end.offset.min(char_len)
+        } else if pos == start_pos {
+            start.offset.min(char_len)..char_len
+        } else if pos == end_pos {
+            0..end.offset.min(char_len)
+        } else {
+            0..char_len
+        };
+        (!range.is_empty()).then_some(range)
+    }
+
+    /// Whether this selection spans more than one page.
+    pub fn is_multi_page(&self) -> bool {
+        self.anchor.page != self.focus.page
     }
 }
 
@@ -82,13 +140,16 @@ pub fn word_at(chars: &[TextChar], i: usize) -> Range<usize> {
 
 /// The line containing character `i`, without its line break.
 pub fn line_at(chars: &[TextChar], i: usize) -> Range<usize> {
-    let i = i.min(chars.len().saturating_sub(1));
+    if chars.is_empty() {
+        return 0..0;
+    }
+    let i = i.min(chars.len() - 1);
     let start = chars[..i].iter().rposition(|c| c.text == "\n").map_or(0, |p| p + 1);
     let end = chars[i..].iter().position(|c| c.text == "\n").map_or(chars.len(), |p| i + p);
     start..end
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Move {
     Left,
     Right,
@@ -98,37 +159,89 @@ pub enum Move {
     LineEnd,
 }
 
-/// Moves a caret, as Shift+arrow keys do in a text editor.
-pub fn move_caret(chars: &[TextChar], caret: usize, m: Move) -> usize {
+/// Result of moving a caret when it may cross a page boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaretStep {
+    /// Stayed on the same page at this offset.
+    Same(usize),
+    /// Crossed before the start of the page (carry desired x for `Up`).
+    PrevPage(Option<u32>),
+    /// Crossed past the end of the page (carry desired x for `Down`).
+    NextPage(Option<u32>),
+}
+
+/// Moves a caret on one page, reporting when the motion crosses onto the
+/// previous or next page.
+pub fn step_caret(chars: &[TextChar], caret: usize, m: Move) -> CaretStep {
     let n = chars.len();
+    let caret = caret.min(n);
     match m {
-        Move::Left => caret.saturating_sub(1),
-        Move::Right => (caret + 1).min(n),
-        Move::LineStart => line_at(chars, caret).start,
-        Move::LineEnd => line_at(chars, caret).end,
+        Move::Left => {
+            if caret > 0 {
+                CaretStep::Same(caret - 1)
+            } else {
+                CaretStep::PrevPage(None)
+            }
+        }
+        Move::Right => {
+            if caret < n {
+                CaretStep::Same(caret + 1)
+            } else {
+                CaretStep::NextPage(None)
+            }
+        }
+        Move::LineStart => CaretStep::Same(line_at(chars, caret).start),
+        Move::LineEnd => CaretStep::Same(line_at(chars, caret).end),
         Move::Up | Move::Down => {
             if n == 0 {
-                return 0;
+                return if m == Move::Up { CaretStep::PrevPage(None) } else { CaretStep::NextPage(None) };
             }
             let line = line_at(chars, caret.min(n - 1));
             let x = caret_x(chars, caret);
             let target = match m {
                 Move::Up if line.start > 0 => line_at(chars, line.start - 1),
                 Move::Down if line.end + 1 < n => line_at(chars, line.end + 1),
-                Move::Up => return 0,
-                _ => return n,
+                Move::Up => return CaretStep::PrevPage(x.map(f32::to_bits)),
+                Move::Down => return CaretStep::NextPage(x.map(f32::to_bits)),
+                _ => unreachable!(),
             };
-            // The caret in the target line closest to the same x.
-            let Some(x) = x else { return target.start };
-            (target.start..=target.end)
-                .min_by(|&a, &b| {
-                    let da = caret_x(chars, a).map_or(f32::MAX, |v| (v - x).abs());
-                    let db = caret_x(chars, b).map_or(f32::MAX, |v| (v - x).abs());
-                    da.total_cmp(&db)
-                })
-                .unwrap_or(target.start)
+            CaretStep::Same(closest_in_line(chars, target, x))
         }
     }
+}
+
+/// Lands a caret entering `chars` from an adjacent page: on the first line
+/// when entering from above (`from_prev == true`), or on the last line when
+/// entering from below (`from_prev == false`).
+pub fn land_on_page(chars: &[TextChar], from_prev: bool, x_bits: Option<u32>) -> usize {
+    let n = chars.len();
+    if n == 0 {
+        return 0;
+    }
+    match x_bits.map(f32::from_bits) {
+        Some(x) => {
+            let line = if from_prev { line_at(chars, 0) } else { line_at(chars, n - 1) };
+            closest_in_line(chars, line, Some(x))
+        }
+        None => {
+            if from_prev {
+                1.min(n)
+            } else {
+                n.saturating_sub(1)
+            }
+        }
+    }
+}
+
+fn closest_in_line(chars: &[TextChar], target: Range<usize>, x: Option<f32>) -> usize {
+    let Some(x) = x else { return target.start };
+    (target.start..=target.end)
+        .min_by(|&a, &b| {
+            let da = caret_x(chars, a).map_or(f32::MAX, |v| (v - x).abs());
+            let db = caret_x(chars, b).map_or(f32::MAX, |v| (v - x).abs());
+            da.total_cmp(&db)
+        })
+        .unwrap_or(target.start)
 }
 
 /// Horizontal position of a caret (left edge of the next character, or the
@@ -222,13 +335,45 @@ mod tests {
     #[test]
     fn caret_movement() {
         let c = sample();
-        assert_eq!(move_caret(&c, 0, Move::Left), 0);
-        assert_eq!(move_caret(&c, 0, Move::Right), 1);
-        assert_eq!(move_caret(&c, 1, Move::Down), 7); // x = 10 → before "f"
-        assert_eq!(move_caret(&c, 7, Move::Up), 1);
-        assert_eq!(move_caret(&c, 7, Move::Down), 8); // last line → end
-        assert_eq!(move_caret(&c, 3, Move::LineStart), 0);
-        assert_eq!(move_caret(&c, 3, Move::LineEnd), 5);
+        assert_eq!(step_caret(&c, 0, Move::Left), CaretStep::PrevPage(None));
+        assert_eq!(step_caret(&c, 0, Move::Right), CaretStep::Same(1));
+        assert_eq!(step_caret(&c, 8, Move::Right), CaretStep::NextPage(None));
+        assert_eq!(step_caret(&c, 1, Move::Down), CaretStep::Same(7)); // x = 10 → before "f"
+        assert_eq!(step_caret(&c, 7, Move::Up), CaretStep::Same(1));
+        assert_eq!(step_caret(&c, 7, Move::Down), CaretStep::NextPage(Some(10.0f32.to_bits())));
+        assert_eq!(step_caret(&c, 1, Move::Up), CaretStep::PrevPage(Some(10.0f32.to_bits())));
+        assert_eq!(step_caret(&c, 3, Move::LineStart), CaretStep::Same(0));
+        assert_eq!(step_caret(&c, 3, Move::LineEnd), CaretStep::Same(5));
+        // Landing on another page preserves the x column.
+        assert_eq!(land_on_page(&c, true, Some(10.0f32.to_bits())), 1);
+        assert_eq!(land_on_page(&c, false, Some(10.0f32.to_bits())), 7);
+        assert_eq!(land_on_page(&c, true, None), 1);
+        assert_eq!(land_on_page(&c, false, None), 7);
+    }
+
+    #[test]
+    fn cross_page_ranges_and_reordering() {
+        // Reordered pages: key 2 first, then key 0, then key 1.
+        let order = [2, 0, 1];
+        // Forward from key 2 offset 3 to key 1 offset 5.
+        let sel = Selection { anchor: Caret { page: 2, offset: 3 }, focus: Caret { page: 1, offset: 5 } };
+        assert_eq!(sel.pages(&order), vec![2, 0, 1]);
+        assert_eq!(sel.range_on(2, 10, &order), Some(3..10));
+        assert_eq!(sel.range_on(0, 8, &order), Some(0..8)); // full middle page
+        assert_eq!(sel.range_on(1, 12, &order), Some(0..5));
+
+        // Backward (anchor on key 1, focus dragged up to key 2) gives identical ranges.
+        let rev = Selection { anchor: Caret { page: 1, offset: 5 }, focus: Caret { page: 2, offset: 3 } };
+        assert_eq!(rev.pages(&order), vec![2, 0, 1]);
+        assert_eq!(rev.range_on(2, 10, &order), Some(3..10));
+        assert_eq!(rev.range_on(0, 8, &order), Some(0..8));
+        assert_eq!(rev.range_on(1, 12, &order), Some(0..5));
+
+        // Single-page selection does not spill onto neighbors.
+        let one = Selection::single(0, 6, 2);
+        assert_eq!(one.range_on(2, 10, &order), None);
+        assert_eq!(one.range_on(0, 8, &order), Some(2..6));
+        assert_eq!(one.range_on(1, 12, &order), None);
     }
 
     #[test]
