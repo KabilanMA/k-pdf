@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "k-pdf"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "k-pdf-viewer"
-version = "0.1.6"
+version = "1.0.1"
 dependencies = [
  "eframe",
  "k-pdf",
