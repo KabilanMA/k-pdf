@@ -584,7 +584,7 @@ fn apply_windows_update(
     std::fs::create_dir_all(&extract_dir).map_err(|e| format!("Could not create extract directory: {e}"))?;
 
     // Windows 10 1803+ and Windows 11 ship `tar.exe` supporting `.zip`; fall back to PowerShell.
-    let tar_ok = Command::new("tar")
+    let tar_ok = silent_command("tar")
         .args(["-xf"])
         .arg(archive)
         .arg("-C")
@@ -595,7 +595,7 @@ fn apply_windows_update(
         .status()
         .is_ok_and(|s| s.success());
     if !tar_ok {
-        let ps = Command::new("powershell")
+        let ps = silent_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -837,6 +837,18 @@ fn sync_bundled_models(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn silent_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
@@ -868,7 +880,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 fn fetch_text(url: &str) -> Result<String, String> {
     let ua = format!("k-pdf/{}", env!("CARGO_PKG_VERSION"));
-    let curl = Command::new("curl")
+    let curl = silent_command("curl")
         .args(["-fsSL", "--connect-timeout", "8", "--max-time", "20", "-H", "Accept: application/vnd.github+json", "-A", &ua, url])
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
@@ -880,7 +892,7 @@ fn fetch_text(url: &str) -> Result<String, String> {
             Err(if err.is_empty() { format!("Update server request failed ({}).", out.status) } else { err })
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let out = Command::new("wget")
+            let out = silent_command("wget")
                 .args(["-qO-", "--timeout=15", "--header=Accept: application/vnd.github+json", &format!("--user-agent={ua}"), url])
                 .stdin(Stdio::null())
                 .output()
@@ -904,7 +916,7 @@ fn download_file(
 ) -> Result<(), String> {
     let ua = format!("k-pdf/{}", env!("CARGO_PKG_VERSION"));
     let _ = std::fs::remove_file(dest);
-    let mut child = match Command::new("curl")
+    let mut child = match silent_command("curl")
         .args(["-fsSL", "--retry", "2", "-A", &ua, "-o"])
         .arg(dest)
         .arg(url)
@@ -914,7 +926,7 @@ fn download_file(
         .spawn()
     {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new("wget")
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => silent_command("wget")
             .args(["-q", &format!("--user-agent={ua}"), "-O"])
             .arg(dest)
             .arg(url)

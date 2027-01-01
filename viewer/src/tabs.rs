@@ -115,11 +115,16 @@ impl TabBar {
 
         // Window buttons pinned on the right.
         if !titlebar::NATIVE {
-            let buttons = Rect::from_min_max(Pos2::new(bar.right() - titlebar::BUTTONS_WIDTH - 4.0, bar.top()), bar.max);
+            let buttons = Rect::from_min_max(
+                Pos2::new(bar.right() - titlebar::BUTTONS_WIDTH - titlebar::RIGHT_PAD, bar.top()),
+                bar.max,
+            );
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::right_to_left(egui::Align::Center)),
                 |ui| {
-                    ui.add_space(4.0);
+                    if titlebar::RIGHT_PAD > 0.0 {
+                        ui.add_space(titlebar::RIGHT_PAD);
+                    }
                     titlebar::window_buttons(ui);
                 },
             );

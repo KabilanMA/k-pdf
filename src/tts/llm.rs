@@ -19,7 +19,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -515,7 +515,7 @@ impl LlmRewriter {
         let threads = std::thread::available_parallelism()
             .map_or(2, |n| n.get().clamp(2, 8));
 
-        let mut cmd = Command::new(&server_bin);
+        let mut cmd = super::espeak::silent_command(&server_bin);
         cmd.args([
             "-m",
             &model_path.to_string_lossy(),
@@ -625,9 +625,10 @@ impl LlmRewriter {
 Rewrite ONLY the TARGET text into natural spoken English as a university professor would read it aloud. \
 Rules: \
 1. Speak every mathematical symbol, Greek letter, superscript (^{...}), subscript (_{...}), equation, scientific notation, and unit in plain English words. \
-2. Keep every variable name, number, sign, and inequality accurate. \
-3. NEVER answer questions, NEVER solve problems, NEVER explain or add commentary, NEVER output quotes or labels. \
-4. Output ONLY the single spoken version of TARGET and nothing else.";
+2. When an acronym is introduced in parentheses right after its expansion (e.g. 'machine learning (ML)'), read it naturally in the flow as 'machine learning, or ML,'. \
+3. Keep every variable name, number, sign, and inequality accurate. \
+4. NEVER answer questions, NEVER solve problems, NEVER explain or add commentary, NEVER output quotes or labels. \
+5. Output ONLY the single spoken version of TARGET and nothing else.";
 
         let mut user = String::new();
         if let Some(ctx) = prev_context.filter(|c| !c.trim().is_empty()) {
@@ -688,7 +689,9 @@ Rules: \
 /// guardrails. Returns `None` if the candidate looks like assistant chatter,
 /// question answering, truncation, length blowup, or left raw math symbols behind.
 pub fn validate_rewritten_speech(raw: &str, deterministic: &str, candidate: &str) -> Option<String> {
-    let mut s = strip_think_blocks(candidate).trim().to_string();
+    let mut s = crate::read_math::normalize_math_unicode(&strip_think_blocks(candidate))
+        .trim()
+        .to_string();
     // Collapse newlines into single spaces.
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     // Strip accidental outer quotes or `"TARGET:"` / `"Spoken:"` labels.
@@ -773,7 +776,7 @@ fn strip_think_blocks(s: &str) -> String {
 
 fn fetch_latest_llama_cpp_asset() -> Result<(String, String, u64), String> {
     let url = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
-    let output = Command::new("curl")
+    let output = super::espeak::silent_command("curl")
         .args(["-fsSL", "-H", "User-Agent: k-pdf", url])
         .output()
         .map_err(|e| format!("Could not run curl to query llama.cpp releases: {e}"))?;
@@ -838,14 +841,14 @@ fn download_url_with_progress(
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
     let dest_str = part.to_string_lossy().into_owned();
-    let mut child = Command::new("curl")
+    let mut child = super::espeak::silent_command("curl")
         .args(["-fL", "--silent", "--show-error", "-o", &dest_str, url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .or_else(|_| {
-            Command::new("wget")
+            super::espeak::silent_command("wget")
                 .args(["-q", "-O", &dest_str, url])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -882,11 +885,11 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
     let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let status = if name.ends_with(".zip") {
         if cfg!(windows) {
-            Command::new("tar")
+            super::espeak::silent_command("tar")
                 .args(["-xf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
                 .status()
                 .or_else(|_| {
-                    Command::new("powershell")
+                    super::espeak::silent_command("powershell")
                         .args([
                             "-NoProfile",
                             "-Command",
@@ -899,12 +902,12 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
                         .status()
                 })
         } else {
-            Command::new("unzip")
+            super::espeak::silent_command("unzip")
                 .args(["-q", "-o", &archive.to_string_lossy(), "-d", &dest.to_string_lossy()])
                 .status()
         }
     } else {
-        Command::new("tar")
+        super::espeak::silent_command("tar")
             .args(["-xzf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
             .status()
     }

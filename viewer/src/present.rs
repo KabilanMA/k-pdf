@@ -469,6 +469,9 @@ pub fn presenter_ui(
                 ui.label(RichText::new("Presenter view").strong());
                 ui.label(RichText::new(&notes.title).color(p.weak));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::titlebar::RIGHT_PAD > 0.0 {
+                        ui.add_space(crate::titlebar::RIGHT_PAD);
+                    }
                     crate::titlebar::window_buttons(ui);
                     ui.add_space(12.0);
                     // The slide number on a small pill.

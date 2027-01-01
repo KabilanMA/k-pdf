@@ -7,9 +7,10 @@
 //! machine.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use super::catalog::{VoiceBackend, VoiceModelSpec};
+use super::espeak::silent_command;
 
 /// Detected GPU accelerator (dedicated VRAM or Apple Silicon unified memory).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +48,7 @@ impl HardwareReport {
         let (total_ram_mb, avail_ram_mb) = detect_ram_mb();
         let gpus = detect_gpus(total_ram_mb);
         let free_disk_mb = disk_probe_dir.and_then(detect_free_disk_mb);
-        let has_espeak = command_exists("espeak-ng") || command_exists("espeak");
+        let has_espeak = super::espeak::find_espeak_ng(disk_probe_dir).is_some() || command_exists("espeak");
         let has_python = command_exists("python3") || command_exists("python");
         let has_docker = command_exists("docker");
 
@@ -203,9 +204,12 @@ impl HardwareReport {
 
         // 4. Optional helper hints.
         if spec.benefits_from_espeak && !self.has_espeak {
-            notes.push(
-                "Tip: `espeak-ng` is not installed; built-in fallback pronunciation will be used. Installing `espeak-ng` noticeably improves pronunciation accuracy.".into(),
-            );
+            let hint = if cfg!(windows) {
+                "Tip: `espeak-ng` is not installed; built-in fallback pronunciation will be used. Click \"Install espeak-ng\" below (12 MB, no admin needed) or run `winget install eSpeak-NG.eSpeak-NG` — or use Supertonic 2, which does not need espeak-ng."
+            } else {
+                "Tip: `espeak-ng` is not installed; built-in fallback pronunciation will be used. Installing `espeak-ng` noticeably improves pronunciation accuracy (or use Supertonic 2, which does not need it)."
+            };
+            notes.push(hint.into());
         }
         if matches!(spec.backend, VoiceBackend::LocalServer { .. }) && !self.has_python {
             if status == CompatibilityStatus::Recommended {
@@ -473,7 +477,7 @@ fn detect_free_disk_mb(dir: &Path) -> Option<u64> {
 
 fn command_exists(bin: &str) -> bool {
     let checker = if cfg!(windows) { "where" } else { "which" };
-    Command::new(checker)
+    silent_command(checker)
         .arg(bin)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -483,7 +487,7 @@ fn command_exists(bin: &str) -> bool {
 }
 
 fn run_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin)
+    let out = silent_command(bin)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

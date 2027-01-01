@@ -98,6 +98,10 @@ pub(crate) fn speak_math(input: &str) -> String {
     // 7. Expand `^{...}` superscripts and `_{...}` subscripts.
     let s = expand_scripts(&s);
 
+    // 7b. Detect parenthetical acronym introductions (`Full Expansion (ACR)`)
+    //     and phrase them naturally in the reading flow (`Full Expansion, or ACR,`).
+    let s = expand_acronym_parentheticals(&s);
+
     // 8. Expand function application (`O(...)`, `δ(s, v)`, `d(v)`, `w(u, v)`,
     //    `N(v)`, `Dijkstra(G, w, s)`), math function words (`lg`, `ln`, `sin`,
     //    `cos`, `tan`, `exp`, `sqrt`), and implicit multiplication (`10(...)`,
@@ -116,7 +120,7 @@ pub(crate) fn speak_math(input: &str) -> String {
 // Stage 1: Unicode math alphanumeric & combining-solidus normalization
 // ---------------------------------------------------------------------------
 
-fn normalize_math_unicode(s: &str) -> String {
+pub(crate) fn normalize_math_unicode(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -236,22 +240,45 @@ fn map_math_alnum(c: char) -> Option<char> {
             return char::from_u32(b'0' as u32 + (cp - lo));
         }
     }
-    // Mathematical Greek bold/italic/bold-italic/sans.
+    // Mathematical Greek bold/italic/bold-italic/sans (+ nabla and variant symbols).
     const GREEK_UPPER: &[u32] = &[0x1D6A8, 0x1D6E2, 0x1D71C, 0x1D756, 0x1D790];
     for &start in GREEK_UPPER {
         if (start..start + 25).contains(&cp) {
             return char::from_u32(0x0391 + (cp - start));
         }
+        if cp == start + 25 {
+            return Some('∇');
+        }
     }
     const GREEK_LOWER: &[u32] = &[0x1D6C2, 0x1D6FC, 0x1D736, 0x1D770, 0x1D7AA];
+    const GREEK_VARIANTS: [char; 7] = ['∂', 'ε', 'θ', 'κ', 'φ', 'ρ', 'π'];
     for &start in GREEK_LOWER {
         if (start..start + 25).contains(&cp) {
             return char::from_u32(0x03B1 + (cp - start));
+        }
+        if (start + 25..start + 32).contains(&cp) {
+            return Some(GREEK_VARIANTS[(cp - (start + 25)) as usize]);
         }
     }
     match c {
         'ℎ' => Some('h'),
         'ℓ' => Some('l'),
+        '𝚤' => Some('i'),
+        '𝚥' => Some('j'),
+        // BMP Letterlike holes in Unicode Mathematical Alphanumeric blocks.
+        'ℬ' => Some('B'),
+        'ℰ' => Some('E'),
+        'ℱ' => Some('F'),
+        'ℋ' | 'ℌ' | 'ℍ' => Some('H'),
+        'ℐ' | 'ℑ' => Some('I'),
+        'ℒ' => Some('L'),
+        'ℳ' => Some('M'),
+        'ℛ' | 'ℜ' => Some('R'),
+        'ℭ' => Some('C'),
+        'ℨ' => Some('Z'),
+        'ℯ' => Some('e'),
+        'ℊ' => Some('g'),
+        'ℴ' => Some('o'),
         '−' => Some('−'),
         _ => None,
     }
@@ -538,11 +565,16 @@ fn expand_scientific_and_units(s: &str) -> String {
 fn match_si_unit(slice: &[char]) -> Option<(&'static str, usize)> {
     const UNITS: &[(&str, &str)] = &[
         ("m/s^{2}", "meters per second squared"),
+        ("kg/m^{3}", "kilograms per cubic meter"),
+        ("g/cm^{3}", "grams per cubic centimeter"),
+        ("W/m^{2}", "watts per square meter"),
         ("m/s", "meters per second"),
         ("km/h", "kilometers per hour"),
         ("cm/s", "centimeters per second"),
         ("rad/s", "radians per second"),
         ("mol/L", "moles per liter"),
+        ("J/mol", "joules per mole"),
+        ("mg/mL", "milligrams per milliliter"),
         ("µm", "micrometers"),
         ("μm", "micrometers"),
         ("µs", "microseconds"),
@@ -551,10 +583,18 @@ fn match_si_unit(slice: &[char]) -> Option<(&'static str, usize)> {
         ("μg", "micrograms"),
         ("µL", "microliters"),
         ("μL", "microliters"),
+        ("µM", "micromolar"),
+        ("μM", "micromolar"),
         ("µA", "microamps"),
         ("μA", "microamps"),
         ("µV", "microvolts"),
         ("μV", "microvolts"),
+        ("µW", "microwatts"),
+        ("μW", "microwatts"),
+        ("µJ", "microjoules"),
+        ("μJ", "microjoules"),
+        ("µF", "microfarads"),
+        ("μF", "microfarads"),
         ("kΩ", "kiloohms"),
         ("MΩ", "megaohms"),
         ("Ω", "ohms"),
@@ -1059,6 +1099,211 @@ fn expand_scripts(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Stage 7b: Parenthetical acronym introduction detection (`Term (ACR)`)
+// ---------------------------------------------------------------------------
+
+/// Detects parenthetical acronym definitions like `"Sparse general matrix-matrix
+/// multiplication (SpGEMM)"` or `"machine learning (ML)"` by aligning the
+/// acronym letters against the immediately preceding words (Schwartz–Hearst
+/// word-initial alignment), and rewrites them as `", or ACR,"` so neural TTS
+/// introduces the acronym clearly in the reading flow instead of running the
+/// words and acronym together.
+fn expand_acronym_parentheticals(s: &str) -> String {
+    if !s.contains('(') {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(s.len() + 24);
+    let mut i = 0;
+
+    while i < n {
+        if chars[i] == '('
+            && i > 0
+            && chars[i - 1].is_whitespace()
+            && let Some(rel_close) = find_matching_paren(&chars[i..])
+        {
+            let inner: String = chars[i + 1..i + rel_close].iter().collect();
+            let trimmed = inner.trim();
+            if is_acronym_of_preceding(trimmed, &out) {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                if out.ends_with(',') {
+                    out.push_str(" or ");
+                } else {
+                    out.push_str(", or ");
+                }
+                out.push_str(trimmed);
+
+                let after_idx = i + rel_close + 1;
+                let next_non_ws = chars[after_idx..].iter().find(|c| !c.is_whitespace()).copied();
+                let followed_by_punct = next_non_ws
+                    .is_none_or(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '"' | '\''));
+                if !followed_by_punct {
+                    out.push(',');
+                }
+                i = after_idx;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn is_acronym_of_preceding(candidate: &str, preceding: &str) -> bool {
+    let Some(core) = acronym_core_letters(candidate) else {
+        return false;
+    };
+    // Extract preceding words within the same clause (stop at sentence/clause boundaries).
+    let clause = preceding
+        .rsplit(['.', ';', ':', '!', '?', '(', ')'])
+        .next()
+        .unwrap_or("");
+    let words: Vec<String> = clause
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+
+    let max_span = (core.len() + 4).clamp(4, 10).min(words.len());
+    let first_ch = core[0];
+
+    // Try every suffix `words[start..]` starting with a word whose initial matches `core[0]`.
+    for start in words.len() - max_span..words.len() {
+        let span = &words[start..];
+        if span.len() < 2 {
+            continue;
+        }
+        if !span[0].starts_with(first_ch) {
+            continue;
+        }
+        // Require at least one genuine multi-letter word (>= 3 chars) in the expansion
+        // so math pairs like `"a and b (AB)"` aren't treated as acronyms.
+        if !span.iter().any(|w| w.len() >= 3) {
+            continue;
+        }
+        if align_acronym_to_span(&core, span, 0, 0, 0, 0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates candidate shape and returns its normalized lowercase alphanumeric
+/// letters (stripping an optional trailing plural `'s'` after an uppercase letter,
+/// e.g. `GPUs` -> `['g', 'p', 'u']`).
+fn acronym_core_letters(candidate: &str) -> Option<Vec<char>> {
+    if candidate.is_empty() || candidate.len() > 14 {
+        return None;
+    }
+    if candidate.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '/'))) {
+        return None;
+    }
+    // Strip optional trailing plural `s` when preceded by an uppercase letter (`GPUs`, `CNNs`, `SMs`).
+    let core_str = if candidate.len() >= 3
+        && candidate.ends_with('s')
+        && candidate.as_bytes()[candidate.len() - 2].is_ascii_uppercase()
+    {
+        &candidate[..candidate.len() - 1]
+    } else {
+        candidate
+    };
+    let upper = core_str.chars().filter(|c| c.is_ascii_uppercase()).count();
+    let alpha = core_str.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    // Require >= 2 uppercase letters and >= 40% uppercase among letters
+    // (accepts `ML`, `GPU`, `SpGEMM`, `SpMV`, `LoRA`, `SoC`, `IoT`, `2D-FFT`,
+    // while rejecting Title Case words like `California`, `Section`, `A100`).
+    if upper < 2 || alpha < 2 || upper * 100 < alpha * 40 {
+        return None;
+    }
+    let letters: Vec<char> = core_str
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (2..=12).contains(&letters.len()).then_some(letters)
+}
+
+fn is_acronym_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an" | "the" | "of" | "in" | "on" | "for" | "to" | "and" | "or" | "by" | "with" | "per" | "from" | "at" | "as"
+    )
+}
+
+/// Aligns `core[ci..]` across `span[wi..]` requiring:
+/// - `span[0]` contributes its initial letter (`wi == 0` cannot be skipped),
+/// - `span[span.len() - 1]` is matched (the acronym immediately follows its expansion),
+/// - at least 2 distinct words contribute their initial letter, and
+/// - at most 1 non-stopword inside the span is skipped (e.g. `"point"` in
+///   `"floating-point operations per second (FLOPS)"`).
+fn align_acronym_to_span(
+    core: &[char],
+    span: &[String],
+    ci: usize,
+    wi: usize,
+    initials: usize,
+    skipped_content: usize,
+) -> bool {
+    if ci == core.len() {
+        return wi == span.len() && initials >= 2;
+    }
+    if wi >= span.len() {
+        return false;
+    }
+
+    let word = span[wi].as_bytes();
+    // Branch 1: Match 1..=4 characters of `core[ci..]` in order inside `word`,
+    // starting at `word[0]` (counts as a word-initial match).
+    if !word.is_empty() && word[0] as char == core[ci] {
+        // Consume first letter at `pos = 0`, then try consuming additional
+        // in-order characters from the same word (e.g. `Sp` in `sparse`, `GE` in `general`,
+        // `MEM` in `memory`, `FL` in `floating`, `Lo` in `low`).
+        let mut positions = vec![(ci + 1, 0usize)];
+        let mut cur_ci = ci + 1;
+        let mut search_from = 1usize;
+        while cur_ci < core.len() && cur_ci - ci < 4 && search_from < word.len() {
+            if let Some(rel) = word[search_from..].iter().position(|&b| b as char == core[cur_ci]) {
+                search_from += rel + 1;
+                cur_ci += 1;
+                positions.push((cur_ci, search_from));
+            } else {
+                break;
+            }
+        }
+        // Prefer consuming fewer letters per word first so multi-word initials win naturally.
+        for (next_ci, _) in positions {
+            if align_acronym_to_span(core, span, next_ci, wi + 1, initials + 1, skipped_content) {
+                return true;
+            }
+        }
+    }
+
+    // Branch 2: Skip an interior word (never skip the first or last word of the expansion).
+    if wi > 0 && wi + 1 < span.len() {
+        let next_skipped = if is_acronym_stopword(&span[wi]) {
+            skipped_content
+        } else {
+            skipped_content + 1
+        };
+        if next_skipped <= 1
+            && align_acronym_to_span(core, span, ci, wi + 1, initials, next_skipped)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+// ---------------------------------------------------------------------------
 // Stage 8: Function calls, math function names, and parentheses
 // ---------------------------------------------------------------------------
 
@@ -1128,12 +1373,23 @@ fn expand_functions_and_parens(s: &str) -> String {
                 }
             }
 
-            // Number immediately followed by `(`: `10(δ(s, u) + δ(u, t))` -> `"10 times, ...,"`.
+            // Number immediately followed by `(`: distinguish subfigure/subitem labels
+            // (`Fig. 1(a)`, `Table 2(b)`, `Section 3(ii)`) from implicit multiplication
+            // (`10(δ(s, u) + δ(u, t))` -> `"10 times, ...,"`).
             if !space_before
                 && trimmed_out.chars().next_back().is_some_and(|c| c.is_ascii_digit())
                 && let Some(rel_close) = find_matching_paren(&chars[i..])
             {
                 let inner: String = chars[i + 1..i + rel_close].iter().collect();
+                let t = inner.trim();
+                let is_sublabel = (t.len() == 1 && t.chars().all(|c| c.is_ascii_lowercase()))
+                    || matches!(t, "ii" | "iii" | "iv");
+                if is_sublabel {
+                    out.push(' ');
+                    out.push_str(t);
+                    i += rel_close + 1;
+                    continue;
+                }
                 let inner_exp = expand_functions_and_parens(&inner);
                 out.push_str(" times, ");
                 out.push_str(&inner_exp);
@@ -1170,6 +1426,24 @@ fn expand_functions_and_parens(s: &str) -> String {
                 let inner: String = chars[i + 1..i + rel_close].iter().collect();
                 if looks_like_math_paren_content(&inner) {
                     let inner_exp = expand_functions_and_parens(&inner);
+                    // Separate parenthetical dimensions/expressions right after a number
+                    // (`64 (8 × 8)` -> `"64, 8 times 8,"`) so digits don't run together.
+                    let after_standalone_num = space_before
+                        && trimmed_out.chars().next_back().is_some_and(|c| c.is_ascii_digit());
+                    if after_standalone_num {
+                        while out.ends_with(' ') {
+                            out.pop();
+                        }
+                        out.push_str(", ");
+                        out.push_str(&inner_exp);
+                        let after = i + rel_close + 1;
+                        let next_non_ws = chars[after..].iter().find(|c| !c.is_whitespace()).copied();
+                        if !next_non_ws.is_none_or(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')')) {
+                            out.push(',');
+                        }
+                        i = after;
+                        continue;
+                    }
                     out.push_str(&inner_exp);
                     // Implicit multiplication after closing paren: `(|V| + |E|) log ...` or `(a)(b)`.
                     let after = i + rel_close + 1;
@@ -1681,6 +1955,10 @@ fn math_symbol_name(c: char) -> Option<&'static str> {
         '¬' => Some("not"),
         '→' | '⟶' => Some("to"),
         '←' | '⟵' => Some("from"),
+        '↑' => Some("up"),
+        '↓' => Some("down"),
+        '✓' | '✔' => Some("check"),
+        '✗' | '✘' => Some("cross"),
         '↔' | '⟷' => Some("if and only if"),
         '⇒' | '⟹' => Some("implies"),
         '⇐' | '⟸' => Some("is implied by"),
@@ -1810,6 +2088,40 @@ mod tests {
         assert_eq!(
             speak_math("Keep single-source, min-heap, e.g. node(s), C++ and CS 4104 (Cao Sections) intact."),
             "Keep single-source, min-heap, e.g. node(s), C++ and CS 4104 (Cao Sections) intact."
+        );
+    }
+
+    #[test]
+    fn expands_parenthetical_acronyms_without_false_positives() {
+        assert_eq!(
+            speak_math("Sparse general matrix-matrix multiplication (SpGEMM) computes the product of two sparse matrices, 𝐴 and 𝐵."),
+            "Sparse general matrix-matrix multiplication, or SpGEMM, computes the product of two sparse matrices, A and B."
+        );
+        assert_eq!(
+            speak_math("We propose FlexSpGEMM, a Flexible machine learning (ML) guided framework."),
+            "We propose FlexSpGEMM, a Flexible machine learning, or ML, guided framework."
+        );
+        assert_eq!(
+            speak_math("Graphics Processing Units (GPUs) use High-Bandwidth Memory (HBM)."),
+            "Graphics Processing Units, or GPUs, use High-Bandwidth Memory, or HBM."
+        );
+        assert_eq!(
+            speak_math("Compressed Sparse Row (CSR), System on a Chip (SoC), and Low-Rank Adaptation (LoRA): all supported."),
+            "Compressed Sparse Row, or CSR, System on a Chip, or SoC, and Low-Rank Adaptation, or LoRA: all supported."
+        );
+        assert_eq!(
+            speak_math("Measured in floating-point operations per second (FLOPS) on Shared Memory (SMEM)."),
+            "Measured in floating-point operations per second, or FLOPS, on Shared Memory, or SMEM."
+        );
+        // Non-acronyms must stay untouched.
+        assert_eq!(
+            speak_math("Stanford University (California) runs NVIDIA GPUs (A100) in Section (II) for CS 4104 (Cao Sections)."),
+            "Stanford University (California) runs NVIDIA GPUs (A100) in Section (II) for CS 4104 (Cao Sections)."
+        );
+        // Subfigure labels and parenthetical dimensions after a number.
+        assert_eq!(
+            speak_math("Fig. 1(a) shows that 64 (8 × 8) beats 1024 (32 × 32) on Fig. 1(b)."),
+            "Fig. 1 a shows that 64, 8 times 8, beats 1024, 32 times 32, on Fig. 1 b."
         );
     }
 }

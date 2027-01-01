@@ -1440,26 +1440,37 @@ fn detect_float_and_table_blocks(
         if words >= 18 {
             return true;
         }
-        // Shorter body paragraphs (1-2 sentences) aligned with a body column margin.
+        // Shorter body paragraphs (1-2 sentences) or full-column wrapped lines
+        // (e.g. a paragraph continuing from the previous page right next to a
+        // table in the adjacent column).
         let aligned = body_lefts.is_empty()
             || body_lefts.iter().any(|&l| (b.bbox.left - l).abs() <= body_h * 2.5);
         let ends_sent = b.text.trim_end().ends_with(['.', '!', '?', ':']);
-        aligned && ends_sent && (words >= 10 || (b.lines.len() >= 2 && words >= 7))
+        let full_col_prose = aligned && b.bbox.width() >= page_w * 0.34 && words >= 7;
+        full_col_prose || (aligned && ends_sent && (words >= 10 || (b.lines.len() >= 2 && words >= 7)))
     };
 
     // Pass A: Multi-column tabular / chart / flowchart rows (3+ horizontally
-    // disjoint blocks sharing the same vertical band).
+    // disjoint non-prose cells sharing the same vertical band).
     // Track (top, bottom, left, right) so a single-column table doesn't absorb
-    // prose in the adjacent column.
+    // prose in an adjacent column of a multi-column layout.
+    let is_column_prose = |b: &PageBlock| -> bool {
+        is_prose_boundary(b)
+            || (is_genuine_body_prose(b, body_h)
+                && !looks_like_numeric_table(&b.text)
+                && b.word_count() >= 4
+                && (body_lefts.is_empty()
+                    || body_lefts.iter().any(|&l| (b.bbox.left - l).abs() <= body_h * 2.5)))
+    };
     let mut tabular_bands: Vec<(f32, f32, f32, f32)> = Vec::new();
     for i in 0..n {
-        if blocks[i].is_numbering() || is_prose_boundary(&blocks[i]) {
+        if blocks[i].is_numbering() || is_column_prose(&blocks[i]) {
             continue;
         }
         let mut row_indices = vec![i];
         let bi = blocks[i].bbox;
         for (j, bj_blk) in blocks.iter().enumerate() {
-            if j == i || bj_blk.is_numbering() || is_prose_boundary(bj_blk) {
+            if j == i || bj_blk.is_numbering() || is_column_prose(bj_blk) {
                 continue;
             }
             let bj = bj_blk.bbox;
@@ -1486,21 +1497,21 @@ fn detect_float_and_table_blocks(
     }
 
     // Absorb table header / label blocks sitting directly above or below a tabular band
-    // within the same horizontal span.
+    // within the same horizontal span (tight horizontal margin so column gutters aren't crossed).
     if !tabular_bands.is_empty() {
         let mut changed = true;
         while changed {
             changed = false;
             for i in 0..n {
-                if skip[i] || blocks[i].is_title || is_prose_boundary(&blocks[i]) {
+                if skip[i] || blocks[i].is_title || is_column_prose(&blocks[i]) {
                     continue;
                 }
                 let b = blocks[i].bbox;
                 let near_band = tabular_bands.iter().any(|&(t, bot, l, r)| {
                     b.bottom >= t - body_h * 3.0
                         && b.top <= bot + body_h * 3.0
-                        && b.right >= l - body_h * 2.0
-                        && b.left <= r + body_h * 2.0
+                        && b.right >= l - body_h
+                        && b.left <= r + body_h
                 });
                 if near_band {
                     skip[i] = true;
@@ -1597,7 +1608,7 @@ fn is_genuine_body_prose(b: &PageBlock, body_h: f32) -> bool {
             prose_alpha += 1;
         }
     }
-    prose_alpha * 100 / non_ws >= 58 && math_syms * 100 / non_ws < 16
+    prose_alpha * 100 / non_ws >= 50 && math_syms * 100 / non_ws < 25
 }
 
 struct KeptBlock {
@@ -1950,7 +1961,8 @@ fn looks_like_code_line(line: &str) -> bool {
     }
     const CODE_MARKERS: &[&str] = &[
         "scf.", "memref.", "vector.", "arith.", "linalg.", "func.", "llvm.", "^bb", "// ", "/*", "*/", "&&", "||",
-        "-> (", "};", ": index", ": f64", ": f32", ": i32", ": i64", "#include",
+        "-> (", "=> {", "};", ": index", ": f64", ": f32", ": i32", ": i64", "#include", "std::", "def ", "fn ",
+        "struct ", "public ", "private ", "static ",
     ];
     if CODE_MARKERS.iter().any(|m| t.contains(m)) {
         return true;
@@ -1984,20 +1996,8 @@ fn looks_like_code_block(b: &PageBlock) -> bool {
 
 fn looks_like_pseudocode_line(line: &str) -> bool {
     let t = line.trim();
-    if t.is_empty() || ends_sentence(t) {
+    if t.is_empty() || ends_sentence(t) || t.contains(". ") {
         return false;
-    }
-    let lower = t.to_ascii_lowercase();
-    if lower.starts_with("for each ")
-        || lower.starts_with("for all ")
-        || lower.starts_with("while ")
-        || lower.starts_with("return ")
-        || lower.starts_with("if ")
-        || lower.starts_with("else")
-        || lower.starts_with("sort ")
-        || lower.starts_with("build ")
-    {
-        return true;
     }
     // Algorithm header or call like `Short-Graph(G, w, s)` or `Dijkstra(G, w, s)`.
     if t.ends_with(')')
@@ -2012,8 +2012,52 @@ fn looks_like_pseudocode_line(line: &str) -> bool {
             return true;
         }
     }
-    // Short assignment statement (`E^{s} = ∅`, `v.N = 0`, `(d_{s}, π_{s}) = Dijkstra(...)`).
-    (t.contains(" = ") || t.contains(" == ")) && t.split_whitespace().count() <= 14
+    let prose_words = prose_word_count(t);
+    // Short assignment statement (`E^{s} = ∅`, `v.N = 0`, `(d_{s}, π_{s}) = Dijkstra(...)`),
+    // excluding wrapped English prose lines containing inline equations (`where α = 0.01 and β = 0.9 are the`).
+    if (t.contains(" = ") || t.contains(" == ")) && prose_words <= 4 && t.split_whitespace().count() <= 14 {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    let starts_kw = lower.starts_with("for each ")
+        || lower.starts_with("for all ")
+        || lower.starts_with("while ")
+        || lower.starts_with("return ")
+        || lower.starts_with("if ")
+        || lower.starts_with("else")
+        || lower.starts_with("sort ")
+        || lower.starts_with("build ");
+    if !starts_kw || prose_words > 4 {
+        return false;
+    }
+    // Require genuine mathematical/pseudocode structure (operators, scripts,
+    // brackets, member-dot identifiers like `G.V`/`v.d`, or very short keyword line
+    // like `return nil`) so wrapped prose lines in any paper are never split.
+    let has_math_or_member = t.contains("^{")
+        || t.contains("_{")
+        || t.chars().any(|c| {
+            matches!(
+                c,
+                '=' | '∈' | '∉' | '≤' | '≥' | '≠' | '<' | '>' | '∞' | '∅' | '∪' | '∩' | '[' | ']' | '(' | ')' | 'π' | 'δ'
+            )
+        })
+        || has_member_dot_ident(t);
+    has_math_or_member || prose_words <= 2
+}
+
+fn has_member_dot_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'.'
+            && bytes[i - 1].is_ascii_alphabetic()
+            && bytes[i + 1].is_ascii_alphabetic()
+            && (i < 2 || !bytes[i - 2].is_ascii_alphanumeric())
+            && (i + 2 >= bytes.len() || !bytes[i + 2].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_display_equation(text: &str) -> bool {
@@ -2239,15 +2283,29 @@ fn is_section_heading(b: &PageBlock, body_h: f32, body_lefts: &[f32]) -> bool {
         "background",
         "motivation",
         "overview",
+        "preliminaries",
+        "problem formulation",
+        "problem statement",
+        "notation",
         "methodology",
         "method",
         "methods",
+        "materials and methods",
         "design",
         "architecture",
         "implementation",
+        "setup",
+        "experimental setup",
         "evaluation",
         "experiments",
+        "experimental results",
+        "empirical results",
         "results",
+        "findings",
+        "analysis",
+        "theoretical analysis",
+        "case study",
+        "ablation study",
         "discussion",
         "limitations",
         "related work",
@@ -2255,8 +2313,15 @@ fn is_section_heading(b: &PageBlock, body_h: f32, body_lefts: &[f32]) -> bool {
         "conclusions",
         "future work",
         "summary",
+        "broader impact",
+        "ethics statement",
         "acknowledgments",
         "acknowledgements",
+        "funding",
+        "data availability",
+        "author contributions",
+        "supplementary material",
+        "proofs",
         "appendix",
     ];
     if KNOWN_HEADINGS.contains(&lower.as_str()) {
@@ -2400,7 +2465,10 @@ fn expand_ligatures(s: &str) -> String {
 /// glyphs, dashes, quotes) while preserving mathematical symbols and geometric
 /// `^{...}` / `_{...}` markers for either deterministic or hybrid-LLM verbalization.
 fn clean_source_text(raw: &str, strip_citations: bool) -> String {
-    let expanded = expand_ligatures(raw);
+    // Normalize Unicode Mathematical Alphanumeric letters (e.g. `𝐴`, `𝐵`, `𝐶`, `𝑥`)
+    // and LaTeX combining solidus sequences upfront so both deterministic and
+    // Hybrid AI modes see clean letters instead of `U+1D434` codepoints.
+    let expanded = crate::read_math::normalize_math_unicode(&expand_ligatures(raw));
     let mut s = if strip_citations {
         strip_all_citations(&expanded)
     } else {
@@ -3079,6 +3147,60 @@ mod tests {
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].text, "This sentence starts on the first page and continues smoothly onto the second page.");
         assert_eq!(units[0].spans.len(), 2);
+
+        // Wrapped prose lines starting with `"for all ..."` or `"while ..."` across a page break
+        // next to a table in the adjacent column must stay part of the paragraph, not be split/skipped.
+        let mut q1 = Vec::new();
+        add_line(&mut q1, "TileSpGEMM fixes the parameter to 16x16. However,", 320.0, 720.0, 10.0);
+        let mut q2 = Vec::new();
+        add_line(&mut q2, "we find that such a fixed tile parameter is not always suitable", 50.0, 200.0, 10.0);
+        add_line(&mut q2, "for all workloads. To better characterize its impact, we define", 50.0, 213.0, 10.0);
+        add_line(&mut q2, "two metrics that control the amount of work assigned to each tile.", 50.0, 226.0, 10.0);
+        // Adjacent-column 3-cell table row at the same Y band as the top two lines of column 1.
+        add_line(&mut q2, "SiO2", 330.0, 200.0, 8.7);
+        add_line(&mut q2, "80.94", 390.0, 200.0, 8.7);
+        add_line(&mut q2, "87.37", 450.0, 200.0, 8.7);
+        let pages2 = [
+            PageInput { width: 612.0, height: 792.0, chars: &q1 },
+            PageInput { width: 612.0, height: 792.0, chars: &q2 },
+        ];
+        let u2 = plan_document(&pages2, ReadMode::Content);
+        let j2: String = u2.iter().map(|u| u.text.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(
+            j2.contains("However, we find that such a fixed tile parameter is not always suitable for all workloads."),
+            "cross-page continuation dropped: {j2}"
+        );
+        assert!(
+            j2.contains("To better characterize its impact, we define two metrics"),
+            "second sentence dropped: {j2}"
+        );
+        assert!(!j2.contains("80.94"), "adjacent table leaked: {j2}");
+    }
+
+    #[test]
+    fn generalizes_across_math_physics_and_biomedical_papers() {
+        // Math/ML prose with inline equations and keywords (`where α = 0.01...`, `if the loss L(x)...`)
+        // must stay smoothly joined as one paragraph, while biomedical headings, acronyms, and SI units work too.
+        let mut p1 = Vec::new();
+        add_line(&mut p1, "Materials and Methods", 50.0, 70.0, 11.5);
+        add_line(&mut p1, "We performed polymerase chain reaction (PCR) and magnetic", 50.0, 92.0, 10.0);
+        add_line(&mut p1, "resonance imaging (MRI) at 37°C with 5 µM buffer.", 50.0, 105.0, 10.0);
+        add_line(&mut p1, "We optimize the objective over each minibatch,", 50.0, 128.0, 10.0);
+        add_line(&mut p1, "where α = 0.01 and β = 0.9 are the momentum terms,", 50.0, 141.0, 10.0);
+        add_line(&mut p1, "if the loss function L(x) decreases across epochs.", 50.0, 154.0, 10.0);
+        let pages = [PageInput { width: 612.0, height: 792.0, chars: &p1 }];
+        let units = plan_document(&pages, ReadMode::Content);
+        assert_eq!(units[0].kind, UnitKind::Heading);
+        assert_eq!(units[0].text, "Materials and Methods");
+        let joined: String = units.iter().map(|u| u.text.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(
+            joined.contains("polymerase chain reaction, or PCR, and magnetic resonance imaging, or MRI, at 37 degrees Celsius with 5 micromolar buffer."),
+            "biomedical acronyms/units failed: {joined}"
+        );
+        assert!(
+            joined.contains("where alpha equals 0.01 and beta equals 0.9 are the momentum terms, if the loss function L of x decreases across epochs."),
+            "math prose paragraph got split: {joined}"
+        );
     }
 
     #[test]

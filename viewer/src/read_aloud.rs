@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -198,6 +198,7 @@ pub struct ReadAloud {
     hardware: Option<HardwareReport>,
     hw_scan: Option<mpsc::Receiver<HardwareReport>>,
     probe_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    espeak_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
 }
 
 impl Default for ReadAloud {
@@ -243,6 +244,7 @@ impl Default for ReadAloud {
             hardware: None,
             hw_scan: None,
             probe_rx: None,
+            espeak_rx: None,
         }
     }
 }
@@ -301,6 +303,43 @@ impl ReadAloud {
         });
         self.probe_rx = Some(rx);
         self.voices_msg = Some((false, "Checking local TTS server…".into()));
+    }
+
+    fn start_espeak_install(&mut self, ctx: &egui::Context) {
+        if self.espeak_rx.is_some() {
+            return;
+        }
+        let Some(target_dir) = self.effective_custom_dir().or_else(tts::user_voices_dir) else {
+            self.voices_msg = Some((true, "Could not determine a folder to install espeak-ng into.".into()));
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let res = tts::install_espeak_ng_windows(&target_dir);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        self.espeak_rx = Some(rx);
+        self.voices_msg = Some((false, "Downloading and installing espeak-ng (12 MB)…".into()));
+    }
+
+    fn poll_espeak_install(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.espeak_rx {
+            match rx.try_recv() {
+                Ok(Ok(bin)) => {
+                    self.voices_msg = Some((false, format!("espeak-ng installed at {}.", bin.display())));
+                    self.espeak_rx = None;
+                    self.start_hardware_scan();
+                }
+                Ok(Err(err)) => {
+                    self.voices_msg = Some((true, err));
+                    self.espeak_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.espeak_rx = None,
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(80)),
+            }
+        }
     }
 
     pub fn set_custom_dir(&mut self, dir: PathBuf) {
@@ -490,6 +529,8 @@ impl ReadAloud {
         if !self.open || self.voices_open || !view.is_positive() || view.width() < 260.0 {
             return None;
         }
+        self.poll_espeak_install(ctx);
+
         let mut action = None;
         let (state, engine_label, fallback, error) = {
             let st = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -1105,6 +1146,8 @@ impl ReadAloud {
             }
         }
 
+        self.poll_espeak_install(ctx);
+
         let mut action = None;
         let mut close = false;
         let custom_dir = self.effective_custom_dir();
@@ -1272,6 +1315,7 @@ impl ReadAloud {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     // Hardware compatibility verdict for the selected model
+                    let mut install_espeak_clicked = false;
                     if let Some(hw) = &self.hardware {
                         let compat = hw.evaluate(spec);
                         let (badge_color, border_color) = match compat.status {
@@ -1291,8 +1335,29 @@ impl ReadAloud {
                                     ui.add_space(2.0);
                                     ui.label(RichText::new(format!("• {note}")).size(11.5).color(p.text));
                                 }
+                                if cfg!(windows) && spec.benefits_from_espeak && !hw.has_espeak {
+                                    ui.add_space(6.0);
+                                    if self.espeak_rx.is_some() {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(RichText::new("Installing espeak-ng…").size(11.5).color(p.weak));
+                                        });
+                                    } else if ui
+                                        .button(format!(
+                                            "Install espeak-ng ({})",
+                                            compress::size(tts::ESPEAK_WIN_MSI_BYTES)
+                                        ))
+                                        .on_hover_text("Download and extract official espeak-ng portably into k-pdf's voices folder (no admin required)")
+                                        .clicked()
+                                    {
+                                        install_espeak_clicked = true;
+                                    }
+                                }
                             });
                         ui.add_space(8.0);
+                    }
+                    if install_espeak_clicked {
+                        self.start_espeak_install(ctx);
                     }
 
                     // Metadata & plain-English explanation card
@@ -2299,14 +2364,14 @@ fn play_pcm(audio: &SynthesizedAudio, stop: &AtomicBool) -> Result<(), String> {
     }
     let rate = audio.sample_rate.to_string();
     let spawn_player = || {
-        Command::new("pw-play")
+        tts::silent_command("pw-play")
             .args(["--raw", "--rate", &rate, "--channels", "1", "--format", "s16", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .or_else(|_| {
-                Command::new("paplay")
+                tts::silent_command("paplay")
                     .args(["--raw", &format!("--rate={rate}"), "--channels=1", "--format=s16le"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -2314,7 +2379,7 @@ fn play_pcm(audio: &SynthesizedAudio, stop: &AtomicBool) -> Result<(), String> {
                     .spawn()
             })
             .or_else(|_| {
-                Command::new("aplay")
+                tts::silent_command("aplay")
                     .args(["-q", "-f", "S16_LE", "-r", &rate, "-c", "1", "-t", "raw", "-"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -2368,7 +2433,7 @@ fn play_pcm(audio: &SynthesizedAudio, stop: &AtomicBool) -> Result<(), String> {
     let wav = tts::encode_wav(audio);
     let tmp = std::env::temp_dir().join(format!("k-pdf-tts-{}.wav", std::process::id()));
     std::fs::write(&tmp, &wav).map_err(|e| format!("Could not write temporary audio: {e}"))?;
-    let mut child = Command::new("afplay")
+    let mut child = tts::silent_command("afplay")
         .arg(&tmp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2421,7 +2486,7 @@ fn speak_system_fallback(text: &str, speed: f32, stop: &AtomicBool) -> Result<()
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut child = {
         let wpm = (165.0 * speed).round().clamp(80.0, 380.0) as u32;
-        Command::new("espeak-ng")
+        tts::silent_command("espeak-ng")
             .args(["-s", &wpm.to_string(), "--", text])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2434,7 +2499,7 @@ fn speak_system_fallback(text: &str, speed: f32, stop: &AtomicBool) -> Result<()
     #[cfg(target_os = "macos")]
     let mut child = {
         let wpm = (185.0 * speed).round().clamp(90.0, 420.0) as u32;
-        Command::new("say")
+        tts::silent_command("say")
             .args(["-r", &wpm.to_string(), text])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2449,8 +2514,8 @@ fn speak_system_fallback(text: &str, speed: f32, stop: &AtomicBool) -> Result<()
         let ps = format!(
             "Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={rate}; $s.Speak('{escaped}')"
         );
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
+        tts::silent_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2565,14 +2630,14 @@ fn download_voice_model(
 
 fn spawn_fetch(url: &str, dest: &Path) -> Result<std::process::Child, String> {
     let dest_str = dest.to_string_lossy().into_owned();
-    Command::new("curl")
+    tts::silent_command("curl")
         .args(["-fL", "--silent", "--show-error", "-o", &dest_str, url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .or_else(|_| {
-            Command::new("wget")
+            tts::silent_command("wget")
                 .args(["-q", "-O", &dest_str, url])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

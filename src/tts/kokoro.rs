@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use rten::{Model, Value, ValueOrView};
 use rten_tensor::{AsView, NdTensor};
@@ -70,7 +69,7 @@ impl KokoroTts {
         } else {
             "en-us"
         };
-        let phonemes = phonemize_kokoro(text, espeak_voice);
+        let phonemes = phonemize_kokoro(text, espeak_voice, self.base_dir.parent());
         let all_ids: Vec<i32> = phonemes
             .chars()
             .filter_map(|c| self.vocab.get(&c).copied())
@@ -178,7 +177,7 @@ fn load_voice_style(base_dir: &Path, speaker: &str) -> Result<VoiceStyle, String
 
 /// Converts text into Kokoro-compatible IPA phonemes, preserving clause punctuation
 /// so StyleTTS2 generates natural intonation and phrasing pauses.
-fn phonemize_kokoro(text: &str, voice: &str) -> String {
+fn phonemize_kokoro(text: &str, voice: &str, voices_dir: Option<&Path>) -> String {
     let mut out = String::new();
     let mut clause = String::new();
     for ch in text.chars() {
@@ -188,7 +187,7 @@ fn phonemize_kokoro(text: &str, voice: &str) -> String {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
                 }
-                out.push_str(&clause_to_kokoro_ipa(trimmed, voice));
+                out.push_str(&clause_to_kokoro_ipa(trimmed, voice, voices_dir));
             }
             clause.clear();
             out.push(ch);
@@ -201,21 +200,13 @@ fn phonemize_kokoro(text: &str, voice: &str) -> String {
         if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
         }
-        out.push_str(&clause_to_kokoro_ipa(trimmed, voice));
+        out.push_str(&clause_to_kokoro_ipa(trimmed, voice, voices_dir));
     }
     out
 }
 
-fn clause_to_kokoro_ipa(clause: &str, voice: &str) -> String {
-    let output = Command::new("espeak-ng")
-        .args(["--ipa", "-q", "-v", voice, "--", clause])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    if let Ok(out) = output
-        && out.status.success()
-    {
-        let raw = String::from_utf8_lossy(&out.stdout);
+fn clause_to_kokoro_ipa(clause: &str, voice: &str, voices_dir: Option<&Path>) -> String {
+    if let Some(raw) = super::espeak::run_espeak_ipa(clause, voice, voices_dir) {
         return normalize_espeak_for_kokoro(&raw);
     }
     // Lightweight rule-based English G2P fallback when espeak-ng is not installed.

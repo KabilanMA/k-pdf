@@ -7,8 +7,7 @@
 //! `espeak-ng` is not installed.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 
 use rten::{Model, Value, ValueOrView};
 use rten_tensor::{AsView, NdTensor};
@@ -26,6 +25,7 @@ struct PiperConfig {
 }
 
 pub struct PiperTts {
+    voices_dir: PathBuf,
     model: Model,
     config: PiperConfig,
 }
@@ -53,12 +53,12 @@ impl PiperTts {
         let model = Model::load_file(&onnx_path)
             .map_err(|e| format!("Could not load {}: {e}", onnx_path.display()))?;
 
-        Ok(PiperTts { model, config })
+        Ok(PiperTts { voices_dir: voices_dir.to_path_buf(), model, config })
     }
 
     pub fn synthesize(&self, text: &str, speed: f32) -> Result<SynthesizedAudio, String> {
         let speed = speed.clamp(0.5, 2.2);
-        let phonemes = phonemize(text, &self.config.espeak_voice);
+        let phonemes = phonemize(text, &self.config.espeak_voice, &self.voices_dir);
         let ids = phonemes_to_ids(&phonemes, &self.config.phoneme_id_map);
         if ids.len() <= 3 {
             return Ok(SynthesizedAudio { sample_rate: self.config.sample_rate, samples: Vec::new() });
@@ -109,7 +109,7 @@ impl PiperTts {
 
 /// Converts text to IPA phonemes while preserving clause punctuation (`,`, `;`,
 /// `:`, `.`, `!`, `?`) so VITS produces natural prosody and pauses.
-fn phonemize(text: &str, voice: &str) -> String {
+fn phonemize(text: &str, voice: &str, voices_dir: &Path) -> String {
     let mut out = String::new();
     let mut clause = String::new();
     for ch in text.chars() {
@@ -119,7 +119,7 @@ fn phonemize(text: &str, voice: &str) -> String {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
                 }
-                out.push_str(&espeak_ipa(trimmed, voice));
+                out.push_str(&espeak_ipa(trimmed, voice, voices_dir));
             }
             clause.clear();
             out.push(ch);
@@ -132,21 +132,13 @@ fn phonemize(text: &str, voice: &str) -> String {
         if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
         }
-        out.push_str(&espeak_ipa(trimmed, voice));
+        out.push_str(&espeak_ipa(trimmed, voice, voices_dir));
     }
     out
 }
 
-fn espeak_ipa(clause: &str, voice: &str) -> String {
-    let output = Command::new("espeak-ng")
-        .args(["--ipa", "-q", "-v", voice, "--", clause])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    if let Ok(out) = output
-        && out.status.success()
-    {
-        let raw = String::from_utf8_lossy(&out.stdout);
+fn espeak_ipa(clause: &str, voice: &str, voices_dir: &Path) -> String {
+    if let Some(raw) = super::espeak::run_espeak_ipa(clause, voice, Some(voices_dir)) {
         // Strip zero-width joiners and tie bars that espeak inserts in diphthongs/affricates.
         return raw
             .replace(['\u{200D}', '\u{0361}', '\u{035C}', '\n', '\r'], " ")

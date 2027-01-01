@@ -3,7 +3,7 @@
 //! models (including PP-OCRv6 Mobile) directly with SHA-256 verification.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -540,7 +540,7 @@ fn download_model(
 /// Starts `curl` (present on Linux, macOS, and Windows 10/11), falling back to
 /// `wget` if `curl` is not installed.
 fn spawn_downloader(url: &str, dest: &Path) -> Result<std::process::Child, String> {
-    let curl = Command::new("curl")
+    let curl = k_pdf::tts::silent_command("curl")
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(dest)
         .arg(url)
@@ -550,7 +550,7 @@ fn spawn_downloader(url: &str, dest: &Path) -> Result<std::process::Child, Strin
         .spawn();
     match curl {
         Ok(child) => Ok(child),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new("wget")
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => k_pdf::tts::silent_command("wget")
             .args(["-q", "-O"])
             .arg(dest)
             .arg(url)

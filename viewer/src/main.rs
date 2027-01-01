@@ -1765,7 +1765,7 @@ impl Viewer {
         let has_images = self.active_tab().is_some_and(|t| t.images.is_some());
         let has_doc = self.active_tab().is_some_and(|t| t.doc.is_some());
 
-        let win_w = if with_window_buttons { titlebar::BUTTONS_WIDTH } else { 0.0 };
+        let win_w = if with_window_buttons { titlebar::BUTTONS_WIDTH + titlebar::RIGHT_PAD } else { 0.0 };
         let badge_ver = self.update_dialog.available_badge().map(|r| r.version.to_string());
         let badge_w = if badge_ver.is_some() { 116.0 } else { 0.0 };
         let more = if has_content { 38.0 } else { 0.0 };
@@ -1778,9 +1778,13 @@ impl Viewer {
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
-                ui.add_space(4.0);
                 if with_window_buttons {
+                    if titlebar::RIGHT_PAD > 0.0 {
+                        ui.add_space(titlebar::RIGHT_PAD);
+                    }
                     titlebar::window_buttons(ui);
+                } else {
+                    ui.add_space(4.0);
                 }
                 if has_images {
                     ui.add_space(4.0);

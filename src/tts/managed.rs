@@ -15,7 +15,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -329,7 +329,7 @@ impl ManagedServer {
             .try_clone()
             .map_err(|e| format!("Could not clone log handle: {e}"))?;
 
-        let mut child = Command::new(&py)
+        let mut child = super::espeak::silent_command(&py)
             .args([
                 "-u",
                 &script.to_string_lossy(),
@@ -432,7 +432,7 @@ fn find_host_python() -> Option<String> {
         &["python3", "python"]
     };
     for &bin in candidates {
-        let ok = Command::new(bin)
+        let ok = super::espeak::silent_command(bin)
             .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -447,7 +447,7 @@ fn find_host_python() -> Option<String> {
 }
 
 fn find_uv() -> Option<String> {
-    let ok = Command::new("uv")
+    let ok = super::espeak::silent_command("uv")
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -461,7 +461,7 @@ fn run_logged<F>(bin: &str, args: &[&str], cancel: &AtomicBool, mut on_line: F) 
 where
     F: FnMut(String),
 {
-    let mut child = Command::new(bin)
+    let mut child = super::espeak::silent_command(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

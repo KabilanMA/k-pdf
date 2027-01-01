@@ -13,6 +13,7 @@
 //! - **Sesame CSM-1B** (Conversational Speech Model)
 
 pub mod catalog;
+pub mod espeak;
 pub mod hardware;
 mod kokoro;
 pub mod llm;
@@ -28,6 +29,10 @@ pub use catalog::{
     CSM_SPEAKERS, HardwareReq, KOKORO_SPEAKERS, ORPHEUS_SPEAKERS, SUPERTONIC_SPEAKERS, SpeakerOption,
     TtsSettings, VOICE_MODELS, VoiceBackend, VoiceFile, VoiceModelId, VoiceModelSpec,
     find_active_voice_model, find_voice_model, user_voices_dir, verify_file_sha256, voice_dirs_with,
+};
+pub use espeak::{
+    ESPEAK_WIN_MSI_BYTES, find_espeak_ng, hide_console_window, install_espeak_ng_windows,
+    run_espeak_ipa, silent_command,
 };
 pub use hardware::{Compatibility, CompatibilityStatus, GpuInfo, HardwareReport};
 pub use llm::{
@@ -161,11 +166,14 @@ impl TtsEngine {
     }
 
     pub fn synthesize(&mut self, text: &str, speed: f32) -> Result<SynthesizedAudio, String> {
+        // Safety net: ensure raw Unicode Mathematical Alphanumeric codepoints
+        // (e.g. `𝐴` U+1D434) never reach espeak-ng / TTS engines as "letter 1 D 4 34".
+        let safe = crate::read_math::normalize_math_unicode(text);
         match self {
-            TtsEngine::Supertonic(st) => st.synthesize(text, speed),
-            TtsEngine::Kokoro(k) => k.synthesize(text, speed),
-            TtsEngine::Piper(p) => p.synthesize(text, speed),
-            TtsEngine::Remote { client, .. } => client.synthesize(text, speed),
+            TtsEngine::Supertonic(st) => st.synthesize(&safe, speed),
+            TtsEngine::Kokoro(k) => k.synthesize(&safe, speed),
+            TtsEngine::Piper(p) => p.synthesize(&safe, speed),
+            TtsEngine::Remote { client, .. } => client.synthesize(&safe, speed),
         }
     }
 }
