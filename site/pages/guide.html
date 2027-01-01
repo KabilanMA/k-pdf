@@ -36,6 +36,7 @@
         <a href="#pages">Reorder, insert, delete</a>
         <a href="#rotate">Rotate</a>
         <a href="#crop">Crop</a>
+        <a href="#stamps">Watermarks, headers &amp; page numbers</a>
       </div>
       <div class="toc-group">
         <h2>Scans &amp; photos</h2>
@@ -192,6 +193,9 @@ cd k-pdf-*-linux-x86_64
         </tbody>
       </table></div>
       <p class="tip"><strong>Tip:</strong> if you're not sure where to start, try <strong>Kokoro-82M</strong> or <strong>Supertonic 2</strong> — both download in one click and run smoothly on any laptop or desktop.</p>
+
+      <h3>Reading equations and scientific notation</h3>
+      <p>By default, Read Aloud uses a fast built-in engine (<strong>Rules</strong>) that reads equations, Greek letters, superscripts, subscripts, scientific notation, and units aloud cleanly with no extra downloads. For heavily technical or mathematical documents, you can also switch to <strong>Hybrid AI</strong> in the Read Aloud bar (or open <strong>Voices… → Math &amp; AI Reader</strong>), pick a small local model from the catalog, and download it in one click. Plain sentences still play instantly while equations are phrased naturally on your computer.</p>
     </section>
 
     <section id="search">
@@ -347,6 +351,17 @@ cd k-pdf-*-linux-x86_64
       {{shot:crop|Choosing the area of the page to keep.}}
     </section>
 
+    <section id="stamps">
+      <h2>Watermarks, headers &amp; page numbers</h2>
+      <p>Open the <strong>⋯</strong> menu and choose <strong>Watermark…</strong>, <strong>Headers &amp; footers…</strong>, or <strong>Page numbers…</strong>. A live preview on the right shows how the page will look before you apply it, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes it anytime.</p>
+      <ul>
+        <li><strong>Watermark:</strong> add text (such as <em>CONFIDENTIAL</em> or <em>DRAFT</em>) or an image, set its size, color, angle, transparency, placement (centered, corner, or tiled across the page), and whether it sits over or behind the page.</li>
+        <li><strong>Headers &amp; footers:</strong> fill in any of the left, center, or right boxes at the top and bottom of the page, click the insert buttons to add the page number, total pages, today's date, or document title, and optionally add a thin divider line or skip the first page.</li>
+        <li><strong>Page numbers:</strong> pick a corner, center, or outside margin (for two-sided printing), choose a format like <code>1 / 10</code> or Roman numerals, set the starting number, and optionally skip the cover page.</li>
+      </ul>
+      <p>Each tab lets you apply to all pages, the current page, odd or even pages, or a list like <code>1, 3-5</code>.</p>
+    </section>
+
     <section id="images">
       <h2>Turn images and phone photos into a PDF</h2>
       <ol>
@@ -460,6 +475,8 @@ cd k-pdf-*-linux-x86_64
 k-pdf-cli redact   in.pdf out.pdf --text "Jane Doe"
 k-pdf-cli compress in.pdf smaller.pdf
 k-pdf-cli compress in.pdf shared.pdf --quality medium     # shrink photos (high, medium, low)
+k-pdf-cli watermark in.pdf out.pdf "CONFIDENTIAL" --opacity 0.2
+k-pdf-cli page-numbers in.pdf out.pdf --position bottom-center --format "Page {page} of {total}"
 k-pdf-cli images   album.pdf photo1.jpg drawing.png
 k-pdf-cli scan     receipts.pdf photo1.jpg photo2.jpg --mode bw
 k-pdf-cli scan     clean-notes.pdf notes.pdf --handwriting

@@ -33,6 +33,7 @@ mod search;
 mod selection;
 mod sidebar;
 mod signature;
+mod stamp_ui;
 mod tab;
 mod tabs;
 mod theme;
@@ -173,6 +174,8 @@ enum Asked {
     OcrDir,
     /// A custom folder containing Read Aloud neural voice models.
     VoicesDir,
+    /// An image to use as a watermark.
+    WatermarkImage,
 }
 
 struct Screenshot {
@@ -218,6 +221,8 @@ struct Viewer {
     ocr_dialog: ocr_ui::OcrDialog,
     /// Self-updater dialog and silent background checker.
     update_dialog: update_ui::UpdateDialog,
+    /// Watermark, headers & footers, and page numbers dialog.
+    stamp_dialog: stamp_ui::StampDialog,
     /// Read Aloud controller, floating player bar, and neural voices dialog.
     read_aloud: read_aloud::ReadAloud,
     /// Signing: choosing a signature, or placing it (remembers last signature
@@ -280,6 +285,7 @@ impl Viewer {
             dialog: dialog::Dialog::default(),
             ocr_dialog: ocr_ui::OcrDialog::default(),
             update_dialog: update_ui::UpdateDialog::default(),
+            stamp_dialog: stamp_ui::StampDialog::default(),
             read_aloud: read_aloud::ReadAloud::default(),
             signing: signature::Signing::default(),
             editor_fonts: editor::FontCache::default(),
@@ -911,6 +917,9 @@ impl Viewer {
             Asked::VoicesDir => {
                 self.read_aloud.set_custom_dir(first);
             }
+            Asked::WatermarkImage => {
+                self.stamp_dialog.set_watermark_image(first);
+            }
         }
     }
 
@@ -934,6 +943,32 @@ impl Viewer {
                     dialog = dialog.set_directory(dir);
                 }
                 self.dialog.pick_folder(&self.ctx, Asked::VoicesDir, dialog);
+            }
+        }
+    }
+
+    fn handle_stamp_action(&mut self, action: stamp_ui::Action) {
+        match action {
+            stamp_ui::Action::BrowseWatermarkImage => {
+                let req = dialog::FileRequest::new()
+                    .set_title("Choose watermark image")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"]);
+                self.dialog.pick(&self.ctx, Asked::WatermarkImage, req);
+            }
+            stamp_ui::Action::ApplyWatermark { positions, watermark } => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.apply_watermark(&positions, &watermark, &self.pool);
+                }
+            }
+            stamp_ui::Action::ApplyHeaderFooter { positions, header_footer } => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.apply_header_footer(&positions, &header_footer, &self.pool);
+                }
+            }
+            stamp_ui::Action::ApplyPageNumbers { positions, page_numbers } => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.apply_page_numbers(&positions, &page_numbers, &self.pool);
+                }
             }
         }
     }
@@ -1431,7 +1466,11 @@ impl Viewer {
     // ------------------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_in_app_open() || self.read_aloud.is_voices_open() || self.update_dialog.is_open() {
+        if self.dialog.is_in_app_open()
+            || self.read_aloud.is_voices_open()
+            || self.update_dialog.is_open()
+            || self.stamp_dialog.is_open()
+        {
             return;
         }
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -2122,11 +2161,38 @@ impl Viewer {
             let compressing = self.tabs[self.active].compressing.is_some();
             if ui
                 .add_enabled(!saving && !compressing, egui::Button::new("Compress…"))
-                .on_hover_text("Save a smaller copy that loses nothing")
+                .on_hover_text("Save a smaller copy, losslessly or by shrinking images")
                 .clicked()
             {
                 ui.close();
                 self.tabs[self.active].compress.open();
+            }
+            if ui
+                .add_enabled(!saving, egui::Button::new("Watermark…"))
+                .on_hover_text("Add a text or image watermark to pages")
+                .clicked()
+            {
+                let title = self.tabs[self.active].doc_name();
+                self.stamp_dialog.open(stamp_ui::StampTab::Watermark, &title);
+                ui.close();
+            }
+            if ui
+                .add_enabled(!saving, egui::Button::new("Headers & footers…"))
+                .on_hover_text("Add headers, footers, date, or document title to pages")
+                .clicked()
+            {
+                let title = self.tabs[self.active].doc_name();
+                self.stamp_dialog.open(stamp_ui::StampTab::HeaderFooter, &title);
+                ui.close();
+            }
+            if ui
+                .add_enabled(!saving, egui::Button::new("Page numbers…"))
+                .on_hover_text("Add page numbers to pages (Arabic, Roman, or book outside margins)")
+                .clicked()
+            {
+                let title = self.tabs[self.active].doc_name();
+                self.stamp_dialog.open(stamp_ui::StampTab::PageNumbers, &title);
+                ui.close();
             }
             ui.separator();
             let show_info = self.tabs[self.active].show_info;
@@ -2727,6 +2793,17 @@ impl eframe::App for Viewer {
             .collect();
         if let Some(action) = self.update_dialog.show(&ctx, &unsaved_names) {
             self.handle_update_action(&ctx, action);
+        }
+        if let Some(tab) = self.active_tab()
+            && tab.doc.is_some()
+            && tab.images.is_none()
+        {
+            let cur = tab.current_page;
+            let count = tab.order.len();
+            let title = tab.doc_name();
+            if let Some(action) = self.stamp_dialog.show(&ctx, cur, count, &title, file_dialog_open) {
+                self.handle_stamp_action(action);
+            }
         }
         self.unsaved_prompt(&ctx);
         self.overwrite_prompt(&ctx);

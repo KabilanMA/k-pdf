@@ -388,6 +388,9 @@ impl TextSink {
                 let line_tol = 0.5 * max_size;
                 if (start.1 - ly).abs() > line_tol {
                     self.newline();
+                } else if (start.0 - lx).hypot(start.1 - ly) <= 0.15 * size {
+                    // Direct continuation from the previous glyph's end
+                    // (including text rotated into -X or diagonal directions).
                 } else if let Some((psx, _)) = self.last_start
                     && end.0 <= psx + 0.15 * size
                 {

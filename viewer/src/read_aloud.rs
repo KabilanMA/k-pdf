@@ -21,8 +21,8 @@ use std::time::Duration;
 use eframe::egui::{self, Align2, CornerRadius, Margin, Pos2, Rect, RichText, Stroke};
 use k_pdf::read::{PageInput, ReadMode, SpeechUnit, UnitKind, plan_document, unit_for_char, unit_for_page, unit_for_point};
 use k_pdf::tts::{
-    self, CompatibilityStatus, HardwareReport, SynthesizedAudio, TtsEngine, TtsSettings, VoiceBackend,
-    VoiceModelId, VoiceModelSpec,
+    self, CompatibilityStatus, HardwareReport, LlmModelId, LlmRewriter, MathSpeechEngine, SynthesizedAudio,
+    TtsEngine, TtsSettings, VoiceBackend, VoiceModelId, VoiceModelSpec,
 };
 use k_pdf::{TextChar, TextExtractor};
 
@@ -82,6 +82,35 @@ struct LoadedEngine {
     id: VoiceModelId,
     endpoint: String,
     engine: TtsEngine,
+}
+
+struct LoadedLlm {
+    id: LlmModelId,
+    endpoint: String,
+    custom_dir: Option<PathBuf>,
+    rewriter: LlmRewriter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalTab {
+    Voices,
+    HybridAi,
+}
+
+#[derive(Clone)]
+struct LlmInstallState {
+    model: LlmModelId,
+    target_dir: PathBuf,
+    stage: String,
+    downloaded: u64,
+    total: u64,
+    verifying: bool,
+    done: Option<Result<PathBuf, String>>,
+}
+
+struct LlmInstallJob {
+    state: Arc<Mutex<LlmInstallState>>,
+    cancel: Arc<AtomicBool>,
 }
 
 enum SynthCmd {
@@ -154,13 +183,17 @@ pub struct ReadAloud {
     stop_flag: Arc<AtomicBool>,
     /// Command channel to the persistent TTS worker thread (created lazily).
     worker_tx: Option<mpsc::Sender<SynthCmd>>,
-    // --- Voice models modal state ---
+    // --- Voice & Hybrid AI modal state ---
     voices_open: bool,
+    modal_tab: ModalTab,
     selected_model: VoiceModelId,
+    selected_llm: LlmModelId,
+    llm_endpoint_input: String,
     dir_input: String,
     endpoint_input: String,
     download: Option<Download>,
     setup_job: Option<SetupJob>,
+    llm_job: Option<LlmInstallJob>,
     voices_msg: Option<(bool, String)>,
     hardware: Option<HardwareReport>,
     hw_scan: Option<mpsc::Receiver<HardwareReport>>,
@@ -171,6 +204,8 @@ impl Default for ReadAloud {
     fn default() -> Self {
         let settings = TtsSettings::load();
         let selected_model = settings.model;
+        let selected_llm = settings.llm_model;
+        let llm_endpoint_input = settings.llm_endpoint.clone();
         let dir_input = settings
             .custom_dir
             .as_ref()
@@ -195,11 +230,15 @@ impl Default for ReadAloud {
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker_tx: None,
             voices_open: false,
+            modal_tab: ModalTab::Voices,
             selected_model,
+            selected_llm,
+            llm_endpoint_input,
             dir_input,
             endpoint_input,
             download: None,
             setup_job: None,
+            llm_job: None,
             voices_msg: None,
             hardware: None,
             hw_scan: None,
@@ -218,9 +257,15 @@ impl ReadAloud {
     }
 
     pub fn open_voices_dialog(&mut self) {
+        self.open_dialog_tab(ModalTab::Voices);
+    }
+
+    fn open_dialog_tab(&mut self, tab: ModalTab) {
         self.settings = TtsSettings::load();
         self.selected_model = tts::find_active_voice_model(&self.settings)
             .map_or(self.settings.model, |(_, id)| id);
+        self.selected_llm = self.settings.llm_model;
+        self.llm_endpoint_input = self.settings.llm_endpoint.clone();
         self.dir_input = self
             .settings
             .custom_dir
@@ -228,6 +273,7 @@ impl ReadAloud {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         self.endpoint_input = self.settings.endpoint_for(self.selected_model);
+        self.modal_tab = tab;
         self.voices_msg = None;
         self.voices_open = true;
         if self.hardware.is_none() {
@@ -333,6 +379,7 @@ impl ReadAloud {
     pub fn poll(&mut self, ctx: &egui::Context, active_tab_id: Option<u64>) -> Option<Action> {
         self.poll_download();
         self.poll_setup();
+        self.poll_llm_install();
 
         // Poll background text planning.
         if let Some(rx) = &self.planning
@@ -533,6 +580,53 @@ impl ReadAloud {
                                     self.tab_id = None;
                                     self.units = Arc::new(Vec::new());
                                     action = Some(Action::Start(StartTarget::Page(jump_page)));
+                                }
+
+                                ui.separator();
+
+                                // Math / symbol reading engine toggle: Deterministic (Default) vs Hybrid AI (llama.cpp)
+                                let is_det = self.settings.math_engine == MathSpeechEngine::Deterministic;
+                                let hybrid_ready = tts::is_hybrid_ready(
+                                    self.settings.llm_model,
+                                    self.settings.custom_dir.as_deref(),
+                                    &self.settings.llm_endpoint,
+                                );
+                                if ui
+                                    .selectable_label(is_det, "Rules")
+                                    .on_hover_text("Default: instant deterministic engine for math, symbols, and equations")
+                                    .clicked()
+                                    && !is_det
+                                {
+                                    self.settings.math_engine = MathSpeechEngine::Deterministic;
+                                    let _ = self.settings.save();
+                                    if is_playing {
+                                        self.begin_speaking(ctx, self.current_idx);
+                                    }
+                                }
+                                let ai_tip = if hybrid_ready {
+                                    format!(
+                                        "Hybrid AI (llama.cpp · {}): rewrites math/equation sentences naturally on CPU while plain prose bypasses the LLM",
+                                        self.settings.llm_model.spec().name
+                                    )
+                                } else {
+                                    "Hybrid AI (llama.cpp): pick and download a small CPU model to verbalize math & equations naturally".into()
+                                };
+                                if ui
+                                    .selectable_label(!is_det, "Hybrid AI")
+                                    .on_hover_text(ai_tip)
+                                    .clicked()
+                                {
+                                    if hybrid_ready {
+                                        if is_det {
+                                            self.settings.math_engine = MathSpeechEngine::HybridLlm;
+                                            let _ = self.settings.save();
+                                            if is_playing {
+                                                self.begin_speaking(ctx, self.current_idx);
+                                            }
+                                        }
+                                    } else {
+                                        self.open_dialog_tab(ModalTab::HybridAi);
+                                    }
                                 }
 
                                 ui.separator();
@@ -860,6 +954,106 @@ impl ReadAloud {
         }
     }
 
+    fn poll_llm_install(&mut self) {
+        let done = {
+            let Some(job) = self.llm_job.as_ref() else { return };
+            let guard = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.done.clone().map(|res| (guard.model, guard.target_dir.clone(), res))
+        };
+        let Some((model, dir, result)) = done else { return };
+        self.llm_job = None;
+        match result {
+            Ok(_) => {
+                self.settings.llm_model = model;
+                self.selected_llm = model;
+                self.settings.math_engine = MathSpeechEngine::HybridLlm;
+                if let Err(e) = self.settings.save() {
+                    self.voices_msg = Some((true, format!("Downloaded, but could not save settings: {e}")));
+                } else {
+                    self.voices_msg = Some((
+                        false,
+                        format!(
+                            "{} & llama.cpp runtime installed in {} and Hybrid AI mode enabled.",
+                            model.spec().name,
+                            tts::llm_dir(&dir).display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => self.voices_msg = Some((true, e)),
+        }
+    }
+
+    fn start_llm_install(&mut self, ctx: &egui::Context, id: LlmModelId) {
+        if self.download.is_some() || self.setup_job.is_some() || self.llm_job.is_some() {
+            return;
+        }
+        let Some(target_dir) = self.effective_custom_dir().or_else(tts::user_voices_dir) else {
+            self.voices_msg = Some((
+                true,
+                "Could not determine a folder to save models in. Set a folder under Voices first.".into(),
+            ));
+            return;
+        };
+        if self.effective_custom_dir() != self.settings.custom_dir {
+            self.settings.custom_dir = self.effective_custom_dir();
+            let _ = self.settings.save();
+        }
+        let spec = id.spec();
+        let state = Arc::new(Mutex::new(LlmInstallState {
+            model: id,
+            target_dir: target_dir.clone(),
+            stage: format!("Preparing llama.cpp & {}…", spec.filename),
+            downloaded: 0,
+            total: spec.bytes,
+            verifying: false,
+            done: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st_bg = state.clone();
+        let c_bg = cancel.clone();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let res = tts::install_hybrid_llm(&target_dir, id, &c_bg, |p| {
+                let mut g = st_bg.lock().unwrap_or_else(|e| e.into_inner());
+                g.stage = p.stage;
+                g.downloaded = p.downloaded;
+                g.total = p.total;
+                g.verifying = p.verifying;
+                ctx_bg.request_repaint();
+            });
+            {
+                let mut g = st_bg.lock().unwrap_or_else(|e| e.into_inner());
+                g.done = Some(res);
+            }
+            ctx_bg.request_repaint();
+        });
+        self.voices_msg = None;
+        self.llm_job = Some(LlmInstallJob { state, cancel });
+    }
+
+    fn delete_llm_model(&mut self, id: LlmModelId) {
+        let Some(dir) = tts::find_llm_model(id, self.settings.custom_dir.as_deref()) else {
+            return;
+        };
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(SynthCmd::Unload);
+        }
+        match tts::remove_llm_model(&dir, id) {
+            Ok(()) => {
+                if self.settings.llm_model == id && self.settings.llm_endpoint.trim().is_empty() {
+                    self.settings.math_engine = MathSpeechEngine::Deterministic;
+                    let _ = self.settings.save();
+                }
+                self.voices_msg = Some((
+                    false,
+                    format!("Removed {} from {}.", id.spec().name, tts::llm_dir(&dir).display()),
+                ));
+            }
+            Err(e) => self.voices_msg = Some((true, e)),
+        }
+    }
+
     fn delete_voice_files(&mut self, id: VoiceModelId) {
         let Some(dir) = tts::find_voice_model(id, self.settings.custom_dir.as_deref()) else {
             return;
@@ -933,13 +1127,26 @@ impl ReadAloud {
                 egui::Color32::from_rgb(25, 125, 55)
             };
 
-            ui.heading("Read Aloud neural voices");
+            ui.horizontal(|ui| {
+                ui.heading("Read Aloud");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let busy_tab = self.download.is_some() || self.setup_job.is_some() || self.llm_job.is_some();
+                    ui.add_enabled_ui(!busy_tab, |ui| {
+                        ui.selectable_value(&mut self.modal_tab, ModalTab::HybridAi, "Math & AI Reader");
+                        ui.selectable_value(&mut self.modal_tab, ModalTab::Voices, "Voices");
+                    });
+                });
+            });
             ui.add_space(4.0);
-            ui.label(
-                RichText::new("Choose a built-in CPU neural voice (one-click offline download) or connect a GPU-class model running locally. Hardware is scanned automatically so you know what runs well on your machine.")
-                    .color(p.weak)
-                    .size(12.5),
-            );
+            let subtitle = match self.modal_tab {
+                ModalTab::Voices => {
+                    "Choose a built-in CPU neural voice (one-click offline download) or connect a GPU-class model running locally. Hardware is scanned automatically so you know what runs well on your machine."
+                }
+                ModalTab::HybridAi => {
+                    "Choose how Read Aloud speaks math, symbols, and equations. The built-in deterministic engine is default (instant, offline, zero extra RAM); optionally enable Hybrid AI (llama.cpp) with a small CPU model from the catalog."
+                }
+            };
+            ui.label(RichText::new(subtitle).color(p.weak).size(12.5));
             ui.add_space(10.0);
 
             // --- Detected Hardware panel ---
@@ -999,10 +1206,15 @@ impl ReadAloud {
 
             ui.add_space(10.0);
 
+            if self.modal_tab == ModalTab::HybridAi {
+                self.show_hybrid_ai_tab(ui, ctx, &custom_dir, amber, ok_green, &mut close);
+                return;
+            }
+
             // --- Voice model dropdown ---
             ui.label(RichText::new("Voice model").strong());
             ui.add_space(4.0);
-            let busy = self.download.is_some() || self.setup_job.is_some();
+            let busy = self.download.is_some() || self.setup_job.is_some() || self.llm_job.is_some();
             let spec = self.selected_model.spec();
             let installed_for = |id: VoiceModelId| {
                 if id.is_local_server() {
@@ -1398,6 +1610,306 @@ impl ReadAloud {
         }
         action
     }
+
+    fn show_hybrid_ai_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        custom_dir: &Option<PathBuf>,
+        amber: egui::Color32,
+        ok_green: egui::Color32,
+        close: &mut bool,
+    ) {
+        let p = theme::palette(ui);
+        let busy = self.llm_job.is_some() || self.download.is_some() || self.setup_job.is_some();
+
+        // --- Reading engine radio selector ---
+        ui.label(RichText::new("Math & symbol reading engine").strong());
+        ui.add_space(4.0);
+        let prev_engine = self.settings.math_engine;
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(
+                    &mut self.settings.math_engine,
+                    MathSpeechEngine::Deterministic,
+                    "Deterministic rules (Default — instant, 0 extra RAM)",
+                );
+                ui.radio_value(
+                    &mut self.settings.math_engine,
+                    MathSpeechEngine::HybridLlm,
+                    "Hybrid AI (llama.cpp CPU GGUF)",
+                );
+            });
+        });
+        if self.settings.math_engine != prev_engine {
+            let _ = self.settings.save();
+            if self.settings.math_engine == MathSpeechEngine::Deterministic {
+                if let Some(tx) = &self.worker_tx {
+                    let _ = tx.send(SynthCmd::Unload);
+                }
+                self.voices_msg = Some((false, "Using the default deterministic math & symbol engine.".into()));
+            } else if tts::is_hybrid_ready(self.settings.llm_model, custom_dir.as_deref(), &self.settings.llm_endpoint) {
+                self.voices_msg = Some((
+                    false,
+                    format!(
+                        "Hybrid AI enabled ({}). Plain prose still bypasses the LLM for instant playback.",
+                        self.settings.llm_model.spec().name
+                    ),
+                ));
+            } else {
+                self.voices_msg = Some((
+                    false,
+                    "Select a CPU model below and click Download & Set Up to enable Hybrid AI.".into(),
+                ));
+            }
+        }
+        ui.add_space(8.0);
+
+        // --- CPU GGUF model catalog dropdown ---
+        ui.label(RichText::new("Hybrid AI model catalog (llama.cpp · GGUF)").strong());
+        ui.add_space(4.0);
+        let hw_ref = self.hardware.as_ref();
+        let label_for_llm = |id: LlmModelId| {
+            let s = id.spec();
+            let hw_tag = hw_ref
+                .map(|h| format!(" · {}", tts::evaluate_llm_hardware(h, s).status.badge()))
+                .unwrap_or_default();
+            if tts::find_llm_model(id, custom_dir.as_deref()).is_some() {
+                format!("{}  [Installed{hw_tag}]", s.name)
+            } else {
+                format!("{}  ({}{hw_tag})", s.name, compress::size(s.bytes))
+            }
+        };
+        ui.add_enabled_ui(!busy, |ui| {
+            egui::ComboBox::from_id_salt("tts-llm-select")
+                .width(ui.available_width())
+                .selected_text(label_for_llm(self.selected_llm))
+                .show_ui(ui, |ui| {
+                    for id in LlmModelId::ALL {
+                        if ui.selectable_value(&mut self.selected_llm, id, label_for_llm(id)).clicked() {
+                            self.voices_msg = None;
+                        }
+                    }
+                });
+        });
+        ui.add_space(8.0);
+
+        let spec = self.selected_llm.spec();
+        let installed_model_dir = tts::find_llm_model(self.selected_llm, custom_dir.as_deref());
+        let llama_bin = tts::find_llama_server(custom_dir.as_deref());
+        let is_selected_active = self.settings.math_engine == MathSpeechEngine::HybridLlm
+            && self.settings.llm_model == self.selected_llm
+            && (installed_model_dir.is_some() && llama_bin.is_some() || !self.settings.llm_endpoint.trim().is_empty());
+
+        egui::ScrollArea::vertical()
+            .id_salt("tts-llm-details-scroll")
+            .max_height(300.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                // Hardware compatibility verdict
+                if let Some(hw) = &self.hardware {
+                    let compat = tts::evaluate_llm_hardware(hw, spec);
+                    let (badge_color, border_color) = match compat.status {
+                        CompatibilityStatus::Recommended => (ok_green, ok_green.gamma_multiply(0.45)),
+                        CompatibilityStatus::CanRunSlowly => (amber, amber.gamma_multiply(0.55)),
+                        CompatibilityStatus::Insufficient => (p.danger, p.danger.gamma_multiply(0.55)),
+                    };
+                    egui::Frame::new()
+                        .fill(p.hover)
+                        .stroke(Stroke::new(1.0, border_color))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(&compat.headline).strong().size(12.5).color(badge_color));
+                            for note in &compat.notes {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(format!("• {note}")).size(11.5).color(p.text));
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // Model metadata card
+                egui::Frame::new()
+                    .fill(p.hover)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(spec.summary).size(12.5));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("How Hybrid AI works").strong().size(12.0));
+                        ui.label(RichText::new(spec.what_to_know).size(11.8).color(p.weak));
+                        ui.add_space(6.0);
+
+                        let runtime_status = match &llama_bin {
+                            Some(bin) => format!("Ready ({})", bin.display()),
+                            None => "Auto-installed on first download (~20–28 MB official llama.cpp binary)".into(),
+                        };
+                        let model_status = match (&installed_model_dir, is_selected_active) {
+                            (Some(d), true) => format!("Active — installed in {}", tts::llm_dir(d).display()),
+                            (Some(d), false) => format!("Installed in {}", tts::llm_dir(d).display()),
+                            (None, _) => "Not downloaded yet".into(),
+                        };
+                        meta_row(
+                            ui,
+                            "Model status",
+                            &model_status,
+                            Some(if is_selected_active {
+                                p.accent
+                            } else if installed_model_dir.is_some() {
+                                p.text
+                            } else {
+                                p.weak
+                            }),
+                        );
+                        meta_row(ui, "llama.cpp", &runtime_status, None);
+                        meta_row(
+                            ui,
+                            "Download",
+                            &format!("{} (GGUF {}, SHA-256 verified)", compress::size(spec.bytes), spec.quantization),
+                            None,
+                        );
+                        meta_row(
+                            ui,
+                            "Memory",
+                            &format!("{} GB RAM min ({} GB rec) · {}", spec.min_ram_gb, spec.rec_ram_gb, spec.cpu_speed_note),
+                            None,
+                        );
+                        meta_row(ui, "Architecture", spec.architecture, None);
+                        meta_row(ui, "License", spec.license, None);
+                        meta_row(ui, "Source", spec.source, None);
+                    });
+
+                ui.add_space(8.0);
+
+                // Optional external OpenAI-compatible endpoint (Ollama, LM Studio, or user-run llama-server)
+                egui::CollapsingHeader::new(
+                    RichText::new("Advanced: connect an existing local server (Ollama / LM Studio / llama-server)")
+                        .size(11.5)
+                        .color(p.weak),
+                )
+                .id_salt("tts-llm-custom-endpoint")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Leave blank to let k-pdf auto-manage llama-server locally. Or enter any OpenAI-compatible http:// URL (for example http://127.0.0.1:11434 for Ollama).")
+                            .size(11.0)
+                            .color(p.weak),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let has_ep = !self.llm_endpoint_input.trim().is_empty();
+                        let field_w = (ui.available_width() - if has_ep { 172.0 } else { 112.0 }).max(150.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.llm_endpoint_input)
+                                .hint_text("Auto-managed llama.cpp (default)")
+                                .desired_width(field_w),
+                        );
+                        if resp.lost_focus() {
+                            self.settings.llm_endpoint = self.llm_endpoint_input.trim().to_string();
+                            let _ = self.settings.save();
+                        }
+                        if ui
+                            .add_enabled(has_ep && self.probe_rx.is_none(), egui::Button::new("Test connection"))
+                            .clicked()
+                        {
+                            self.settings.llm_endpoint = self.llm_endpoint_input.trim().to_string();
+                            let _ = self.settings.save();
+                            self.start_server_probe(ctx, self.settings.llm_endpoint.clone());
+                        }
+                        if has_ep && ui.button("Clear").clicked() {
+                            self.llm_endpoint_input.clear();
+                            self.settings.llm_endpoint.clear();
+                            let _ = self.settings.save();
+                        }
+                    });
+                });
+            });
+
+        // --- Install progress bar ---
+        if let Some(job) = &self.llm_job {
+            let st = job.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            ui.add_space(10.0);
+            let frac = if st.total > 0 {
+                (st.downloaded as f32 / st.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let label = if st.verifying {
+                st.stage.clone()
+            } else {
+                format!("{} — {} / {}", st.stage, compress::size(st.downloaded), compress::size(st.total))
+            };
+            ui.add(egui::ProgressBar::new(frac).text(label).animate(true));
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        if let Some((is_err, msg)) = &self.voices_msg {
+            ui.add_space(8.0);
+            ui.colored_label(if *is_err { p.danger } else { p.accent }, msg);
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if let Some(job) = &self.llm_job {
+                if ui.button("Cancel download").clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            } else if installed_model_dir.is_none() || llama_bin.is_none() {
+                let label = if llama_bin.is_none() {
+                    format!("Download & Set Up ({} + llama.cpp)", compress::size(spec.bytes))
+                } else {
+                    format!("Download model ({})", compress::size(spec.bytes))
+                };
+                if theme::primary_button(ui, &label).clicked() {
+                    self.start_llm_install(ctx, self.selected_llm);
+                }
+                if !self.llm_endpoint_input.trim().is_empty()
+                    && ui.button("Use custom URL").clicked()
+                {
+                    self.settings.llm_endpoint = self.llm_endpoint_input.trim().to_string();
+                    self.settings.llm_model = self.selected_llm;
+                    self.settings.math_engine = MathSpeechEngine::HybridLlm;
+                    let _ = self.settings.save();
+                    self.voices_msg = Some((
+                        false,
+                        format!("Hybrid AI enabled using custom server {}.", self.settings.llm_endpoint),
+                    ));
+                }
+            } else {
+                if !is_selected_active {
+                    if theme::primary_button(ui, "Use Hybrid AI with this model").clicked() {
+                        self.settings.llm_model = self.selected_llm;
+                        self.settings.math_engine = MathSpeechEngine::HybridLlm;
+                        if let Err(e) = self.settings.save() {
+                            self.voices_msg = Some((true, format!("Could not save Hybrid AI setting: {e}")));
+                        } else {
+                            self.voices_msg = Some((
+                                false,
+                                format!("Hybrid AI enabled with {} (llama.cpp auto-starts on Play).", spec.name),
+                            ));
+                        }
+                    }
+                } else {
+                    ui.label(RichText::new("Hybrid AI active with this model").color(p.accent));
+                }
+                if ui
+                    .button("Remove model")
+                    .on_hover_text("Delete downloaded GGUF weights to free disk space")
+                    .clicked()
+                {
+                    self.delete_llm_model(self.selected_llm);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    *close = true;
+                }
+            });
+        });
+    }
 }
 
 fn meta_row(ui: &mut egui::Ui, label: &str, value: &str, color: Option<egui::Color32>) {
@@ -1484,23 +1996,100 @@ fn extract_and_plan(source: PlanSource, mode: ReadMode, target: StartTarget) -> 
 
 fn tts_worker_loop(rx: mpsc::Receiver<SynthCmd>, status: Arc<Mutex<SharedStatus>>, ctx: egui::Context) {
     let mut loaded: Option<LoadedEngine> = None;
+    let mut loaded_llm: Option<LoadedLlm> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             SynthCmd::Unload => {
                 loaded = None;
+                loaded_llm = None;
             }
             SynthCmd::Speak { units, start_idx, settings, stop } => {
                 if stop.load(Ordering::SeqCst) {
                     continue;
                 }
-                run_speak_session(&mut loaded, units, start_idx, &settings, &stop, &status, &ctx);
+                run_speak_session(
+                    &mut loaded,
+                    &mut loaded_llm,
+                    units,
+                    start_idx,
+                    &settings,
+                    &stop,
+                    &status,
+                    &ctx,
+                );
             }
         }
     }
 }
 
+fn ensure_hybrid_llm<'a>(
+    loaded_llm: &'a mut Option<LoadedLlm>,
+    units: &[SpeechUnit],
+    start_idx: usize,
+    settings: &TtsSettings,
+    stop: &AtomicBool,
+) -> (Option<&'a LlmRewriter>, &'static str) {
+    if settings.math_engine != MathSpeechEngine::HybridLlm {
+        *loaded_llm = None;
+        return (None, "");
+    }
+    // Only spin up llama-server if at least one upcoming unit actually contains math/symbols.
+    let has_upcoming_math = units[start_idx..].iter().any(|u| u.has_math);
+    if !has_upcoming_math {
+        return (None, " · Hybrid AI");
+    }
+    let want_ep = settings.llm_endpoint.trim().to_string();
+    let need_reload = loaded_llm.as_ref().is_none_or(|l| {
+        l.id != settings.llm_model
+            || l.endpoint != want_ep
+            || l.custom_dir != settings.custom_dir
+    });
+    if need_reload {
+        *loaded_llm = None;
+        match LlmRewriter::start(
+            settings.llm_model,
+            settings.custom_dir.as_deref(),
+            &want_ep,
+            stop,
+        ) {
+            Ok(rewriter) => {
+                *loaded_llm = Some(LoadedLlm {
+                    id: settings.llm_model,
+                    endpoint: want_ep,
+                    custom_dir: settings.custom_dir.clone(),
+                    rewriter,
+                });
+            }
+            Err(_) => {
+                // Fall back gracefully to the deterministic math engine without interrupting speech.
+                return (None, " · Rules fallback");
+            }
+        }
+    }
+    (loaded_llm.as_ref().map(|l| &l.rewriter), " · Hybrid AI")
+}
+
+fn spoken_text_for_unit(
+    units: &[SpeechUnit],
+    idx: usize,
+    rewriter: Option<&LlmRewriter>,
+    stop: &AtomicBool,
+) -> String {
+    let unit = &units[idx];
+    if let Some(rw) = rewriter
+        && unit.has_math
+    {
+        let prev = idx.checked_sub(1).and_then(|p| units.get(p)).map(|pu| pu.text.as_str());
+        rw.rewrite(&unit.raw_text, &unit.text, prev, stop)
+    } else {
+        unit.text.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_speak_session(
     loaded: &mut Option<LoadedEngine>,
+    loaded_llm: &mut Option<LoadedLlm>,
     units: Arc<Vec<SpeechUnit>>,
     start_idx: usize,
     settings: &TtsSettings,
@@ -1508,12 +2097,17 @@ fn run_speak_session(
     status: &Arc<Mutex<SharedStatus>>,
     ctx: &egui::Context,
 ) {
+    let (rewriter, llm_badge) = ensure_hybrid_llm(loaded_llm, &units, start_idx, settings, stop);
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
+
     let resolved = tts::find_active_voice_model(settings);
     let Some((dir, model_id)) = resolved else {
         // Immediate fallback to system speech so Read Aloud works before downloading a voice.
         {
             let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-            st.engine_label = "System voice".into();
+            st.engine_label = format!("System voice{llm_badge}");
             st.using_system_fallback = true;
             st.state = PlayState::Speaking;
         }
@@ -1528,7 +2122,8 @@ fn run_speak_session(
                 st.state = PlayState::Speaking;
             }
             ctx.request_repaint();
-            if let Err(e) = speak_system_fallback(&units[idx].text, settings.speed, stop) {
+            let spoken = spoken_text_for_unit(&units, idx, rewriter, stop);
+            if let Err(e) = speak_system_fallback(&spoken, settings.speed, stop) {
                 let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                 st.state = PlayState::Idle;
                 st.error = Some(e);
@@ -1583,7 +2178,7 @@ fn run_speak_session(
         return;
     }
 
-    let engine_label = match model_id {
+    let base_label = match model_id {
         VoiceModelId::Supertonic2 => format!("Supertonic 2 ({effective_speaker})"),
         VoiceModelId::Kokoro82m => format!("Kokoro-82M ({effective_speaker})"),
         VoiceModelId::PiperLessac => "Piper Lessac".into(),
@@ -1596,12 +2191,13 @@ fn run_speak_session(
     };
     {
         let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-        st.engine_label = engine_label;
+        st.engine_label = format!("{base_label}{llm_badge}");
         st.using_system_fallback = false;
     }
 
-    // Two-thread lookahead: this thread synthesizes up to 2 sentences ahead while
-    // a dedicated player thread plays audio without gaps.
+    // Two-thread lookahead: this thread rewrites math (if Hybrid AI is enabled)
+    // and synthesizes up to 2 sentences ahead while a dedicated player thread
+    // plays audio without gaps.
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<(usize, UnitKind, SynthesizedAudio)>(2);
     let stop_play = stop.clone();
     let status_play = status.clone();
@@ -1638,7 +2234,11 @@ fn run_speak_session(
             break;
         }
         let unit = &units[idx];
-        match engine.synthesize(&unit.text, settings.speed) {
+        let spoken = spoken_text_for_unit(&units, idx, rewriter, stop);
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match engine.synthesize(&spoken, settings.speed) {
             Ok(audio) => {
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -1905,7 +2505,9 @@ fn download_voice_model(
             ctx.request_repaint();
             continue;
         }
-        let part = dest.with_extension("part");
+        let mut part_os = dest.as_os_str().to_os_string();
+        part_os.push(".part");
+        let part = PathBuf::from(part_os);
         let _ = std::fs::remove_file(&part);
         {
             let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());

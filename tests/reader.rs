@@ -1262,3 +1262,60 @@ endcmap end end";
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].rects.len(), 1);
 }
+
+#[test]
+fn watermarks_headers_footers_and_page_numbers_save_and_reopen() {
+    let p1 = k_pdf::edit::fields::blank_document(612.0, 792.0);
+    let d1 = Document::from_bytes(p1.clone()).unwrap();
+    let d2 = Document::from_bytes(p1).unwrap();
+    let mut merged = Vec::new();
+    k_pdf::write_document(&[&d1, &d2], &[(0, 0), (1, 0)], &mut merged).unwrap();
+    let doc = Document::from_bytes(merged).unwrap();
+
+    let mut changes = k_pdf::Changes::default();
+    // Rotate page 2 by 90° first to verify stamps respect display orientation.
+    k_pdf::edit::rotate_page(&doc, 1, 90, &mut changes).unwrap();
+    let wm = k_pdf::edit::Watermark {
+        kind: k_pdf::edit::WatermarkKind::Text("DRAFT".into()),
+        opacity: 0.2,
+        position: k_pdf::edit::WatermarkPosition::Tile,
+        ..Default::default()
+    };
+    k_pdf::edit::add_watermark(&doc, &[0, 1], &wm, &mut changes).unwrap();
+
+    let hf = k_pdf::edit::HeaderFooter {
+        header_left: "Quarterly Review".into(),
+        footer_right: "{title}".into(),
+        title: "Q4".into(),
+        header_rule: true,
+        footer_rule: true,
+        skip_first_page: true,
+        ..Default::default()
+    };
+    k_pdf::edit::add_header_footer(&doc, &[0, 1], &hf, Some(2), &mut changes).unwrap();
+
+    let pn = k_pdf::edit::PageNumbers {
+        position: k_pdf::edit::PageNumberPos::BottomCenter,
+        format: "Page {page} of {total}".into(),
+        ..Default::default()
+    };
+    k_pdf::edit::add_page_numbers(&doc, &[0, 1], &pn, Some(2), &mut changes).unwrap();
+
+    // Save and reopen cleanly.
+    let mut out = Vec::new();
+    k_pdf::write_document_with_changes(&[&doc], &[(0, 0), (0, 1)], &changes, &mut out).unwrap();
+    let saved = Document::from_bytes(out).unwrap();
+    let pages = saved.pages().unwrap();
+    assert_eq!(pages.len(), 2);
+    let mut ext = TextExtractor::new(&saved);
+    let t1 = ext.extract_page(&pages[0]).unwrap();
+    let t2 = ext.extract_page(&pages[1]).unwrap();
+    assert!(
+        t1.contains("DRAFT") && t1.contains("Page 1 of 2") && !t1.contains("Quarterly Review"),
+        "unexpected t1={t1:?}"
+    );
+    assert!(
+        t2.contains("DRAFT") && t2.contains("Quarterly Review") && t2.contains("Q4") && t2.contains("Page 2 of 2"),
+        "unexpected t2={t2:?}"
+    );
+}

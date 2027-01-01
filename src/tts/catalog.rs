@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use crate::read::ReadMode;
 
+use super::llm::{LlmModelId, MathSpeechEngine};
+
 /// How a voice model runs on the user's machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceBackend {
@@ -295,7 +297,7 @@ const SUPERTONIC_2_FILES: &[VoiceFile] = &[
         name: "supertonic-2/voice_styles/F5.json",
         url: "https://huggingface.co/Supertone/supertonic-2/resolve/main/voice_styles/F5.json",
         bytes: 419_709,
-        sha256: "ce52f82327da63ff18481ce2dd8060c7df432e0168d748745ef3e21b92d706a5",
+        sha256: "ce7645ad7e3c13cca04e0d62bf890ef9ac401988005ba8f5e9c9b59257bc6931",
     },
     VoiceFile {
         name: "supertonic-2/voice_styles/M1.json",
@@ -418,7 +420,7 @@ const PIPER_RYAN_FILES: &[VoiceFile] = &[
         name: "piper/en_US-ryan-medium.onnx.json",
         url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json",
         bytes: 6_382,
-        sha256: "d29061675e660113d51f81650e922134d704cab750271f9ce2bcb05121f925a60",
+        sha256: "d29061675e660113d51f81650e922134d94cab750271f9ce2bcb05121f925a60",
     },
 ];
 
@@ -700,6 +702,12 @@ pub struct TtsSettings {
     pub speed: f32,
     /// Reading mode (`Content` or `Everything`).
     pub mode: ReadMode,
+    /// How math symbols & equations are verbalized (`Deterministic` by default, or opt-in `HybridLlm`).
+    pub math_engine: MathSpeechEngine,
+    /// Selected CPU GGUF model when `math_engine == MathSpeechEngine::HybridLlm`.
+    pub llm_model: LlmModelId,
+    /// Optional external OpenAI-compatible `/v1/chat/completions` URL (e.g. Ollama or custom llama-server).
+    pub llm_endpoint: String,
     /// Optional user-chosen folder for storing and loading native CPU voice models.
     pub custom_dir: Option<PathBuf>,
     /// Per-model custom OpenAI-compatible server URLs (`model-id -> http://...`).
@@ -713,6 +721,9 @@ impl Default for TtsSettings {
             speaker: "F1".into(),
             speed: 1.0,
             mode: ReadMode::Content,
+            math_engine: MathSpeechEngine::Deterministic,
+            llm_model: LlmModelId::Qwen3_0_6B,
+            llm_endpoint: String::new(),
             custom_dir: None,
             endpoints: BTreeMap::new(),
         }
@@ -815,6 +826,17 @@ impl TtsSettings {
                         s.mode = m;
                     }
                 }
+                "math_engine" => {
+                    if let Some(e) = MathSpeechEngine::from_id(v) {
+                        s.math_engine = e;
+                    }
+                }
+                "llm_model" => {
+                    if let Some(id) = LlmModelId::from_id(v) {
+                        s.llm_model = id;
+                    }
+                }
+                "llm_endpoint" if !v.is_empty() => s.llm_endpoint = v.to_string(),
                 "dir" if !v.is_empty() => s.custom_dir = Some(PathBuf::from(v)),
                 _ => {}
             }
@@ -824,12 +846,17 @@ impl TtsSettings {
 
     fn format(&self) -> String {
         let mut out = format!(
-            "model={}\nspeaker={}\nspeed={:.2}\nmode={}\n",
+            "model={}\nspeaker={}\nspeed={:.2}\nmode={}\nmath_engine={}\nllm_model={}\n",
             self.model.id(),
             self.speaker,
             self.speed,
             self.mode.id(),
+            self.math_engine.id(),
+            self.llm_model.id(),
         );
+        if !self.llm_endpoint.trim().is_empty() {
+            out.push_str(&format!("llm_endpoint={}\n", self.llm_endpoint.trim()));
+        }
         if let Some(dir) = &self.custom_dir {
             out.push_str(&format!("dir={}\n", dir.display()));
         }
@@ -959,6 +986,9 @@ mod tests {
             speaker: "af_heart".into(),
             speed: 1.25,
             mode: ReadMode::Everything,
+            math_engine: MathSpeechEngine::HybridLlm,
+            llm_model: LlmModelId::Gemma3_1B,
+            llm_endpoint: "http://127.0.0.1:11434".into(),
             custom_dir: Some(PathBuf::from("/tmp/my-voices")),
             endpoints,
         };
@@ -975,6 +1005,14 @@ mod tests {
             let spec = id.spec();
             assert!(!spec.what_to_know.is_empty());
             assert!(!spec.setup_instructions.is_empty());
+            for file in spec.files {
+                assert_eq!(file.sha256.len(), 64, "invalid SHA-256 length for {}", file.name);
+                assert!(
+                    file.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "non-hex SHA-256 for {}",
+                    file.name
+                );
+            }
         }
     }
 }

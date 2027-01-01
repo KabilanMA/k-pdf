@@ -23,6 +23,11 @@ USAGE:
     k-pdf-cli blocks  <file.pdf> <page>
     k-pdf-cli crop    <in.pdf> <out.pdf> <left> <top> <right> <bottom> [pages]
     k-pdf-cli rotate  <in.pdf> <out.pdf> <degrees> [pages]
+    k-pdf-cli watermark <in.pdf> <out.pdf> <text> [--angle -45] [--opacity 0.22] [--size 64] [--color #bf2626] [--tile] [--behind] [--pages 1,3-5]
+    k-pdf-cli header-footer <in.pdf> <out.pdf> [--header-left …] [--header-center …] [--header-right …]
+                      [--footer-left …] [--footer-center …] [--footer-right …] [--size 9.5] [--start 1] [--skip-first] [--rule] [--pages …]
+    k-pdf-cli page-numbers <in.pdf> <out.pdf> [--position bottom-center] [--format \"{page} / {total}\"] [--style arabic|roman|ROMAN|alpha|ALPHA]
+                      [--start 1] [--skip-first] [--size 10] [--pages …]
     k-pdf-cli edit    <in.pdf> <out.pdf> <page> <block> <new text>
     k-pdf-cli redact  <in.pdf> <out.pdf> <page> <left> <top> <right> <bottom>
     k-pdf-cli redact  <in.pdf> <out.pdf> --text <words> [pages]
@@ -37,7 +42,7 @@ USAGE:
                       [--font <family>] [--ink black|blue]
     k-pdf-cli search  <file.pdf> <words> [--case] [--words] [--no-images]
     k-pdf-cli ocr     <file.pdf> [--page N]
-    k-pdf-cli read    <file.pdf> [--mode content|everything] [--page N]
+    k-pdf-cli read    <file.pdf> [--mode content|everything] [--page N] [--math deterministic|hybrid-llm] [--llm-model <id>]
     k-pdf-cli speak   <text> <out.wav> [--model supertonic-2|piper-lessac|piper-ryan|piper-cori] [--speaker F1] [--speed 1.0] [--dir <voices>]
     k-pdf-cli scan    <out.pdf> <photo>... [--mode color|gray|bw|original] [--whole]
                       [--no-straighten] [--handwriting] [--corners x1,y1,x2,y2,x3,y3,x4,y4]
@@ -83,6 +88,14 @@ COMMANDS:
              page as shown; all pages, or e.g. \"1,3-5\"); \"crop in out none\" uncrops
     rotate   Turn pages clockwise by 90, 180 or 270 degrees (negative: counterclockwise);
              all pages, or e.g. \"1,3-5\"
+    watermark Add a diagonal, tiled, or corner text watermark to pages (--angle,
+             --opacity, --size, --color #RRGGBB, --tile, --behind, --pages)
+    header-footer Add headers and/or footers with {page}, {total}, {date}, {title}
+             placeholders (--header-left/center/right, --footer-left/center/right,
+             --size, --start, --skip-first, --rule, --pages)
+    page-numbers Add page numbers (--position bottom-center|bottom-right|bottom-left|
+             top-center|top-right|top-left|bottom-outside|top-outside, --format,
+             --style arabic|roman|ROMAN|alpha|ALPHA, --start, --skip-first, --pages)
     blocks   List the editable text blocks of a page (1-based)
     edit     Replace a text block (numbered as by `blocks`) with new text, keeping
              its font, size and color
@@ -159,6 +172,9 @@ fn main() -> ExitCode {
         Some("blocks") if args.len() == 3 => blocks(&args[1], &args[2]),
         Some("crop") if args.len() >= 4 => crop(&args[1..]),
         Some("rotate") if args.len() == 4 || args.len() == 5 => rotate(&args[1..]),
+        Some("watermark") if args.len() >= 4 => watermark_cmd(&args[1..]),
+        Some("header-footer") if args.len() >= 3 => header_footer_cmd(&args[1..]),
+        Some("page-numbers") if args.len() >= 3 => page_numbers_cmd(&args[1..]),
         Some("redact") if args.len() >= 4 => redact(&args[1..]),
         Some("compress") if args.len() >= 3 => compress(&args[1..]),
         Some("edit") if args.len() == 6 => edit(&args[1], &args[2], &args[3], &args[4], &args[5]),
@@ -1222,6 +1238,12 @@ fn read_cmd(args: &[String]) -> CliResult {
     let mut path = None;
     let mut mode = k_pdf::read::ReadMode::Content;
     let mut only_page: Option<usize> = None;
+    #[cfg(feature = "tts")]
+    let mut math_engine = k_pdf::tts::MathSpeechEngine::Deterministic;
+    #[cfg(feature = "tts")]
+    let mut llm_model = k_pdf::tts::LlmModelId::Qwen3_0_6B;
+    #[cfg(feature = "tts")]
+    let mut llm_endpoint = String::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1237,6 +1259,25 @@ fn read_cmd(args: &[String]) -> CliResult {
                     return Err("page numbers start at 1".into());
                 }
                 only_page = Some(p - 1);
+            }
+            #[cfg(feature = "tts")]
+            "--math" => {
+                i += 1;
+                let v = args.get(i).ok_or("--math needs deterministic or hybrid-llm")?;
+                math_engine = k_pdf::tts::MathSpeechEngine::from_id(v)
+                    .ok_or("expected --math deterministic or hybrid-llm")?;
+            }
+            #[cfg(feature = "tts")]
+            "--llm-model" => {
+                i += 1;
+                let v = args.get(i).ok_or("--llm-model needs a catalog model id (e.g. qwen3-0.6b)")?;
+                llm_model = k_pdf::tts::LlmModelId::from_id(v)
+                    .ok_or("unknown --llm-model (try qwen3-0.6b, smollm2-360m, qwen2.5-0.5b, gemma-3-1b, qwen2.5-1.5b)")?;
+            }
+            #[cfg(feature = "tts")]
+            "--llm-endpoint" => {
+                i += 1;
+                llm_endpoint = args.get(i).ok_or("--llm-endpoint needs an http:// URL")?.clone();
             }
             s if s.starts_with('-') => return Err(format!("unknown option: {s}").into()),
             s => path = Some(s),
@@ -1258,6 +1299,17 @@ fn read_cmd(args: &[String]) -> CliResult {
         .map(|(w, h, c)| k_pdf::read::PageInput { width: *w, height: *h, chars: c })
         .collect();
     let units = k_pdf::read::plan_document(&inputs, mode);
+
+    #[cfg(feature = "tts")]
+    let rewriter = if math_engine == k_pdf::tts::MathSpeechEngine::HybridLlm {
+        let settings = k_pdf::tts::TtsSettings::load();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ep = if llm_endpoint.is_empty() { settings.llm_endpoint.as_str() } else { llm_endpoint.as_str() };
+        Some(k_pdf::tts::LlmRewriter::start(llm_model, settings.custom_dir.as_deref(), ep, &stop)?)
+    } else {
+        None
+    };
+
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for (idx, u) in units.iter().enumerate() {
         if let Some(p) = only_page
@@ -1272,7 +1324,19 @@ fn read_cmd(args: &[String]) -> CliResult {
             k_pdf::read::UnitKind::Paragraph => "BODY",
             k_pdf::read::UnitKind::Raw => "RAW",
         };
-        writeln!(out, "[{:>3} p.{} {kind}] {}", idx + 1, u.page + 1, u.text)?;
+        #[cfg(feature = "tts")]
+        let spoken = if let Some(rw) = &rewriter
+            && u.has_math
+        {
+            let prev = idx.checked_sub(1).and_then(|p| units.get(p)).map(|pu| pu.text.as_str());
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            rw.rewrite(&u.raw_text, &u.text, prev, &stop)
+        } else {
+            u.text.clone()
+        };
+        #[cfg(not(feature = "tts"))]
+        let spoken = u.text.clone();
+        writeln!(out, "[{:>3} p.{} {kind}] {}", idx + 1, u.page + 1, spoken)?;
     }
     out.flush()?;
     Ok(())
@@ -1497,4 +1561,209 @@ fn update_cmd(args: &[String]) -> CliResult {
             Ok(())
         }
     }
+}
+
+fn parse_hex_color(s: &str) -> Result<[f32; 3], Box<dyn std::error::Error>> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 {
+        return Err(format!("invalid color '{s}' (expected #RRGGBB)").into());
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16)?;
+    let g = u8::from_str_radix(&hex[2..4], 16)?;
+    let b = u8::from_str_radix(&hex[4..6], 16)?;
+    Ok([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0])
+}
+
+fn save_changed_pdf(doc: &Document, input: &str, output: &str, changes: &k_pdf::Changes) -> CliResult {
+    if std::path::Path::new(input).canonicalize().ok() == std::path::Path::new(output).canonicalize().ok() {
+        return Err("the output must be a different file than the input".into());
+    }
+    let count = doc.page_count()?;
+    let order: Vec<(usize, usize)> = (0..count).map(|p| (0, p)).collect();
+    k_pdf::write_document_with_changes(&[doc], &order, changes, std::fs::File::create(output)?)?;
+    Ok(())
+}
+
+fn watermark_cmd(args: &[String]) -> CliResult {
+    let (input, output, text) = (&args[0], &args[1], &args[2]);
+    let mut wm = k_pdf::edit::Watermark { kind: k_pdf::edit::WatermarkKind::Text(text.clone()), ..Default::default() };
+    let mut pages_spec: Option<&str> = None;
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--angle" if i + 1 < args.len() => {
+                wm.angle_deg = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--opacity" if i + 1 < args.len() => {
+                wm.opacity = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--size" if i + 1 < args.len() => {
+                wm.size = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--color" if i + 1 < args.len() => {
+                wm.color = parse_hex_color(&args[i + 1])?;
+                i += 2;
+            }
+            "--tile" => {
+                wm.position = k_pdf::edit::WatermarkPosition::Tile;
+                i += 1;
+            }
+            "--behind" => {
+                wm.layer = k_pdf::edit::WatermarkLayer::Behind;
+                i += 1;
+            }
+            "--pages" if i + 1 < args.len() => {
+                pages_spec = Some(&args[i + 1]);
+                i += 2;
+            }
+            other => return Err(format!("unknown watermark option '{other}'").into()),
+        }
+    }
+    let doc = open_pdf(input)?;
+    let count = doc.page_count()?;
+    let pages = match pages_spec {
+        Some(spec) => parse_page_list(spec, count)?,
+        None => (0..count).collect(),
+    };
+    let mut changes = k_pdf::Changes::default();
+    let n = k_pdf::edit::add_watermark(&doc, &pages, &wm, &mut changes)?;
+    save_changed_pdf(&doc, input, output, &changes)?;
+    println!("wrote {output}: watermarked {n} pages");
+    Ok(())
+}
+
+fn header_footer_cmd(args: &[String]) -> CliResult {
+    let (input, output) = (&args[0], &args[1]);
+    let mut hf = k_pdf::edit::HeaderFooter::default();
+    let mut pages_spec: Option<&str> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--header-left" if i + 1 < args.len() => {
+                hf.header_left = args[i + 1].clone();
+                i += 2;
+            }
+            "--header-center" if i + 1 < args.len() => {
+                hf.header_center = args[i + 1].clone();
+                i += 2;
+            }
+            "--header-right" if i + 1 < args.len() => {
+                hf.header_right = args[i + 1].clone();
+                i += 2;
+            }
+            "--footer-left" if i + 1 < args.len() => {
+                hf.footer_left = args[i + 1].clone();
+                i += 2;
+            }
+            "--footer-center" if i + 1 < args.len() => {
+                hf.footer_center = args[i + 1].clone();
+                i += 2;
+            }
+            "--footer-right" if i + 1 < args.len() => {
+                hf.footer_right = args[i + 1].clone();
+                i += 2;
+            }
+            "--size" if i + 1 < args.len() => {
+                hf.size = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--color" if i + 1 < args.len() => {
+                hf.color = parse_hex_color(&args[i + 1])?;
+                i += 2;
+            }
+            "--start" if i + 1 < args.len() => {
+                hf.start_number = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--title" if i + 1 < args.len() => {
+                hf.title = args[i + 1].clone();
+                i += 2;
+            }
+            "--skip-first" => {
+                hf.skip_first_page = true;
+                i += 1;
+            }
+            "--rule" => {
+                hf.header_rule = true;
+                hf.footer_rule = true;
+                i += 1;
+            }
+            "--pages" if i + 1 < args.len() => {
+                pages_spec = Some(&args[i + 1]);
+                i += 2;
+            }
+            other => return Err(format!("unknown header-footer option '{other}'").into()),
+        }
+    }
+    let doc = open_pdf(input)?;
+    let count = doc.page_count()?;
+    let pages = match pages_spec {
+        Some(spec) => parse_page_list(spec, count)?,
+        None => (0..count).collect(),
+    };
+    let mut changes = k_pdf::Changes::default();
+    let n = k_pdf::edit::add_header_footer(&doc, &pages, &hf, Some(count), &mut changes)?;
+    save_changed_pdf(&doc, input, output, &changes)?;
+    println!("wrote {output}: stamped headers/footers on {n} pages");
+    Ok(())
+}
+
+fn page_numbers_cmd(args: &[String]) -> CliResult {
+    let (input, output) = (&args[0], &args[1]);
+    let mut pn = k_pdf::edit::PageNumbers::default();
+    let mut pages_spec: Option<&str> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--position" if i + 1 < args.len() => {
+                pn.position = k_pdf::edit::PageNumberPos::parse(&args[i + 1])
+                    .ok_or_else(|| format!("unknown position '{}'", args[i + 1]))?;
+                i += 2;
+            }
+            "--format" if i + 1 < args.len() => {
+                pn.format = args[i + 1].clone();
+                i += 2;
+            }
+            "--style" if i + 1 < args.len() => {
+                pn.style = k_pdf::edit::NumberStyle::parse(&args[i + 1])
+                    .ok_or_else(|| format!("unknown number style '{}'", args[i + 1]))?;
+                i += 2;
+            }
+            "--start" if i + 1 < args.len() => {
+                pn.start_number = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--size" if i + 1 < args.len() => {
+                pn.size = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--color" if i + 1 < args.len() => {
+                pn.color = parse_hex_color(&args[i + 1])?;
+                i += 2;
+            }
+            "--skip-first" => {
+                pn.skip_first_page = true;
+                i += 1;
+            }
+            "--pages" if i + 1 < args.len() => {
+                pages_spec = Some(&args[i + 1]);
+                i += 2;
+            }
+            other => return Err(format!("unknown page-numbers option '{other}'").into()),
+        }
+    }
+    let doc = open_pdf(input)?;
+    let count = doc.page_count()?;
+    let pages = match pages_spec {
+        Some(spec) => parse_page_list(spec, count)?,
+        None => (0..count).collect(),
+    };
+    let mut changes = k_pdf::Changes::default();
+    let n = k_pdf::edit::add_page_numbers(&doc, &pages, &pn, Some(count), &mut changes)?;
+    save_changed_pdf(&doc, input, output, &changes)?;
+    println!("wrote {output}: numbered {n} pages");
+    Ok(())
 }

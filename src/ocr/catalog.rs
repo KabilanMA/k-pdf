@@ -383,5 +383,15 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        for spec in &MODELS {
+            for file in spec.files {
+                assert_eq!(file.sha256.len(), 64, "invalid SHA-256 length for {}", file.name);
+                assert!(
+                    file.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "non-hex SHA-256 for {}",
+                    file.name
+                );
+            }
+        }
     }
 }

@@ -15,6 +15,7 @@
 pub mod catalog;
 pub mod hardware;
 mod kokoro;
+pub mod llm;
 pub mod managed;
 mod piper;
 pub mod remote;
@@ -29,6 +30,11 @@ pub use catalog::{
     find_active_voice_model, find_voice_model, user_voices_dir, verify_file_sha256, voice_dirs_with,
 };
 pub use hardware::{Compatibility, CompatibilityStatus, GpuInfo, HardwareReport};
+pub use llm::{
+    LLM_MODELS, LlmInstallProgress, LlmModelId, LlmModelSpec, LlmRewriter, MathSpeechEngine,
+    evaluate_llm_hardware, find_llama_server, find_llm_model, install_hybrid_llm, is_hybrid_ready,
+    llama_cpp_dir, llm_dir, llm_model_path, remove_llm_model,
+};
 pub use managed::{
     ManagedServer, SetupProgress, find_managed_runtime, is_runtime_installed, remove_runtime, runtime_dir,
     setup_runtime,

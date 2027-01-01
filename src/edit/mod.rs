@@ -21,6 +21,7 @@ pub mod fields;
 pub mod fonts;
 mod picture;
 mod redact;
+pub mod stamp;
 #[cfg(feature = "render")]
 mod subset;
 
@@ -31,6 +32,10 @@ pub use content::Glyph;
 pub use fonts::FontLook;
 pub use picture::place_image;
 pub use redact::{find_text, redact_page, Redacted};
+pub use stamp::{
+    add_header_footer, add_page_numbers, add_watermark, expand_template, HeaderFooter, NumberStyle, PageNumberPos,
+    PageNumbers, Watermark, WatermarkKind, WatermarkLayer, WatermarkPosition,
+};
 
 use crate::document::Document;
 use crate::error::{Error, Result};

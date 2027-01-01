@@ -1031,6 +1031,62 @@ impl Tab {
         }
     }
 
+    fn base_pages_for(&self, positions: &[usize]) -> Vec<usize> {
+        positions
+            .iter()
+            .filter_map(|&pos| self.order.get(pos).and_then(|&key| self.sources.get(key)))
+            .filter(|(d, _)| *d == 0)
+            .map(|&(_, p)| p)
+            .collect()
+    }
+
+    pub fn apply_watermark(&mut self, positions: &[usize], wm: &k_pdf::edit::Watermark, pool: &Pool) {
+        let pages = self.base_pages_for(positions);
+        if pages.is_empty() {
+            self.error = Some("Save the file first to stamp pages inserted from other documents.".into());
+            return;
+        }
+        match self.editor.watermark(&pages, wm) {
+            Ok(before) => {
+                self.record(Undo::Text(before));
+                self.content_changed(pool);
+            }
+            Err(e) => self.error = Some(format!("Could not add watermark: {e}")),
+        }
+    }
+
+    pub fn apply_header_footer(&mut self, positions: &[usize], hf: &k_pdf::edit::HeaderFooter, pool: &Pool) {
+        let pages = self.base_pages_for(positions);
+        if pages.is_empty() {
+            self.error = Some("Save the file first to stamp pages inserted from other documents.".into());
+            return;
+        }
+        let total = self.order.len().max(1);
+        match self.editor.header_footer(&pages, hf, total) {
+            Ok(before) => {
+                self.record(Undo::Text(before));
+                self.content_changed(pool);
+            }
+            Err(e) => self.error = Some(format!("Could not add header/footer: {e}")),
+        }
+    }
+
+    pub fn apply_page_numbers(&mut self, positions: &[usize], pn: &k_pdf::edit::PageNumbers, pool: &Pool) {
+        let pages = self.base_pages_for(positions);
+        if pages.is_empty() {
+            self.error = Some("Save the file first to number pages inserted from other documents.".into());
+            return;
+        }
+        let total = self.order.len().max(1);
+        match self.editor.page_numbers(&pages, pn, total) {
+            Ok(before) => {
+                self.record(Undo::Text(before));
+                self.content_changed(pool);
+            }
+            Err(e) => self.error = Some(format!("Could not add page numbers: {e}")),
+        }
+    }
+
     pub fn set_redact_mode(&mut self, on: bool, signing: &mut signature::Signing, pool: &Pool) {
         if on {
             self.rotate_mode = false;

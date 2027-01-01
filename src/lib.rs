@@ -38,6 +38,7 @@ mod object;
 pub mod ocr;
 mod parser;
 pub mod read;
+mod read_math;
 #[cfg(feature = "compress")]
 pub mod scan;
 #[cfg(feature = "render")]

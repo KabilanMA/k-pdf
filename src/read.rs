@@ -95,8 +95,15 @@ pub struct SpeechSpan {
 /// One speakable unit (usually a single sentence, title, or section heading).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeechUnit {
-    /// Speech-ready text (de-hyphenated, ligatures expanded, citations stripped in Content mode).
+    /// Deterministic speech-ready text (de-hyphenated, ligatures expanded,
+    /// citations stripped in Content mode, and math/symbols verbalized).
     pub text: String,
+    /// Pre-verbalized cleaned source text (preserving math symbols and
+    /// geometric `^{...}` / `_{...}` markers) for optional hybrid LLM rewriting.
+    pub raw_text: String,
+    /// True when `raw_text` contains math symbols, equations, scripts, or
+    /// scientific notation that the optional hybrid LLM reader should verbalize.
+    pub has_math: bool,
     /// First page on which this unit appears (0-based index into `pages`).
     pub page: usize,
     /// Visual highlight spans (may cover two columns or two pages when a sentence wraps).
@@ -283,19 +290,69 @@ impl PageBlock {
     }
 }
 
-/// Splits a page's positioned `TextChar`s (already in reading order) into lines.
-/// When `strip_superscript_cites` is true (`ReadMode::Content`), elevated
-/// smaller-font superscript digits/citation markers (e.g. `kernel¹.`, `word²⁻⁴`)
-/// are dropped cleanly using glyph geometry.
+/// Raw line fragment before geometric math reassembly (inline split-delimiter
+/// joining, big-operator attachment, script tagging, and piecewise braces).
+struct RawLine {
+    char_start: usize,
+    char_end: usize,
+    items: Vec<(String, Option<BBox>)>,
+    bbox: BBox,
+    median_h: f32,
+}
+
+impl RawLine {
+    fn recompute_metrics(&mut self) {
+        let mut heights: Vec<f32> = self
+            .items
+            .iter()
+            .filter_map(|(t, r)| {
+                let r = (*r)?;
+                t.chars().any(|ch| ch.is_alphabetic()).then_some(r.height())
+            })
+            .collect();
+        if heights.is_empty() {
+            heights = self.items.iter().filter_map(|(_, r)| r.map(BBox::height)).collect();
+        }
+        // Use the 75th percentile height so mixed normal+script fragments
+        // (e.g. `a_{ij}` or `∑_{(u,v)∈E^s} N(u)`) keep the body glyph height
+        // rather than the smaller script height.
+        if heights.is_empty() {
+            self.median_h = 0.0;
+        } else {
+            heights.sort_by(|a, b| a.total_cmp(b));
+            self.median_h = heights[(heights.len() * 3) / 4];
+        }
+    }
+
+    fn raw_text(&self) -> String {
+        let mut s = String::new();
+        for (t, _) in &self.items {
+            s.push_str(t);
+        }
+        s.trim().to_string()
+    }
+}
+
+/// Exact glyph baseline y-coordinate in display space (`TextExtractor` emits
+/// glyph boxes spanning `[-0.2 em, +0.8 em]` around the baseline).
+fn glyph_baseline(r: BBox) -> f32 {
+    r.bottom - 0.2 * r.height()
+}
+
+/// Splits a page's positioned `TextChar`s (already in reading order) into lines,
+/// rejoining TeX/PDF inline math fragments split by shifted delimiters or scripts,
+/// tagging geometric math superscripts (`^{...}`) and subscripts (`_{...}`),
+/// reconstructing piecewise `{` equations and big-operator (`∑`, `∏`, `∫`) limits,
+/// and (in `ReadMode::Content`) stripping prose superscript footnote/citation markers.
 fn extract_lines(chars: &[TextChar], strip_superscript_cites: bool) -> Vec<Line> {
-    let mut lines = Vec::new();
+    let mut raw: Vec<RawLine> = Vec::new();
     let mut start: Option<usize> = None;
     let mut end: usize = 0;
     let mut items: Vec<(String, Option<BBox>)> = Vec::new();
     let mut bbox: Option<BBox> = None;
     let mut prev_rect: Option<BBox> = None;
 
-    let flush = |lines: &mut Vec<Line>,
+    let flush = |raw: &mut Vec<RawLine>,
                  start: &mut Option<usize>,
                  end: usize,
                  items: &mut Vec<(String, Option<BBox>)>,
@@ -310,54 +367,26 @@ fn extract_lines(chars: &[TextChar], strip_superscript_cites: bool) -> Vec<Line>
             items.clear();
             return;
         };
-        let mut heights: Vec<f32> = items
-            .iter()
-            .filter_map(|(t, r)| {
-                let r = (*r)?;
-                t.chars().any(|ch| ch.is_alphabetic()).then_some(r.height())
-            })
-            .collect();
-        if heights.is_empty() {
-            heights = items.iter().filter_map(|(_, r)| r.map(BBox::height)).collect();
-        }
-        let mh = median(&mut heights);
-        let mut bottoms: Vec<f32> = items
-            .iter()
-            .filter_map(|(t, r)| {
-                let r = (*r)?;
-                (t.chars().any(|ch| ch.is_alphabetic()) && r.height() >= mh * 0.8).then_some(r.bottom)
-            })
-            .collect();
-        let baseline_bottom = if bottoms.is_empty() { b.bottom } else { median(&mut bottoms) };
-
-        let mut text = String::new();
-        for (i, (tok, rect)) in items.iter().enumerate() {
-            if strip_superscript_cites
-                && mh > 2.0
-                && let Some(r) = *rect
-                && is_superscript_marker(tok, r, mh, baseline_bottom, items, i)
-            {
-                continue;
-            }
-            text.push_str(tok);
-        }
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            lines.push(Line {
+        let has_non_ws = items.iter().any(|(t, _)| !t.trim().is_empty());
+        if has_non_ws {
+            let mut rl = RawLine {
                 char_start: s,
                 char_end: end,
-                text: trimmed.to_string(),
+                items: std::mem::take(items),
                 bbox: b,
-                median_h: mh,
-            });
+                median_h: 0.0,
+            };
+            rl.recompute_metrics();
+            raw.push(rl);
+        } else {
+            items.clear();
         }
         *start = None;
-        items.clear();
     };
 
     for (idx, c) in chars.iter().enumerate() {
         if c.text == "\n" {
-            flush(&mut lines, &mut start, end, &mut items, &mut bbox);
+            flush(&mut raw, &mut start, end, &mut items, &mut bbox);
             prev_rect = None;
             continue;
         }
@@ -369,7 +398,7 @@ fn extract_lines(chars: &[TextChar], strip_superscript_cites: bool) -> Vec<Line>
                 let x_back = r.left < pr.left - 0.6 * h;
                 let x_gap = r.left - pr.right > 2.2 * h;
                 if y_jump || x_back || x_gap {
-                    flush(&mut lines, &mut start, end, &mut items, &mut bbox);
+                    flush(&mut raw, &mut start, end, &mut items, &mut bbox);
                 }
             }
             if start.is_none() {
@@ -387,8 +416,467 @@ fn extract_lines(chars: &[TextChar], strip_superscript_cites: bool) -> Vec<Line>
             items.push((c.text.clone(), None));
         }
     }
-    flush(&mut lines, &mut start, end, &mut items, &mut bbox);
-    lines
+    flush(&mut raw, &mut start, end, &mut items, &mut bbox);
+
+    // Pass 1: Re-attach inline math fragments that PDF/LaTeX split with `\n`
+    // around superscripts (`E^s`, `w^T`), subscripts (`d_s`, `π_s`), or tall
+    // `CMEX10` delimiters (`10( δ(s, u) + δ(u, t) ) ≤ 11 δ(s, t)`).
+    let mut merged: Vec<RawLine> = Vec::with_capacity(raw.len());
+    for rl in raw {
+        let can_join = merged.last().is_some_and(|prev| should_join_inline_fragment(prev, &rl));
+        if can_join {
+            let prev = merged.last_mut().unwrap();
+            let h = prev.median_h.max(rl.median_h).max(1.0);
+            let gap = rl.bbox.left - prev.bbox.right;
+            let is_tiny_script = rl.median_h > 0.0 && prev.median_h > 0.0 && rl.median_h < prev.median_h * 0.85;
+            if gap > 0.22 * h && !(is_tiny_script && gap < 0.5 * h) {
+                prev.items.push((" ".into(), None));
+            }
+            prev.items.extend(rl.items);
+            prev.bbox.union(rl.bbox);
+            prev.char_start = prev.char_start.min(rl.char_start);
+            prev.char_end = prev.char_end.max(rl.char_end);
+            prev.recompute_metrics();
+        } else {
+            merged.push(rl);
+        }
+    }
+
+    // Pass 2: Re-attach out-of-order TeX big operators (`∑`, `∏`, `∫`, ...)
+    // emitted on a separate line right next to their subscript/summand row.
+    let mut consumed = vec![false; merged.len()];
+    for i in 0..merged.len() {
+        if consumed[i] {
+            continue;
+        }
+        let op_text = merged[i].raw_text();
+        if !matches!(op_text.as_str(), "∑" | "∏" | "∫" | "∬" | "∮" | "⋃" | "⋂") {
+            continue;
+        }
+        let op_box = merged[i].bbox;
+        let op_cy = 0.5 * (op_box.top + op_box.bottom);
+        let best_target = (0..merged.len())
+            .filter(|&j| j != i && !consumed[j])
+            .filter(|&j| {
+                let tb = merged[j].bbox;
+                let h = merged[j].median_h.max(8.0);
+                let t_cy = 0.5 * (tb.top + tb.bottom);
+                (t_cy - op_cy).abs() <= 1.8 * h
+                    && tb.left >= op_box.left - 0.8 * h
+                    && tb.left <= op_box.right + 2.8 * h
+            })
+            .min_by(|&a, &b| {
+                let da = (merged[a].bbox.left - op_box.right).abs();
+                let db = (merged[b].bbox.left - op_box.right).abs();
+                da.total_cmp(&db)
+            });
+        if let Some(ti) = best_target {
+            let op_items = merged[i].items.clone();
+            let op_cs = merged[i].char_start;
+            let op_ce = merged[i].char_end;
+            let target = &mut merged[ti];
+            let mut combined = op_items;
+            combined.extend(std::mem::take(&mut target.items));
+            target.items = combined;
+            target.bbox.union(op_box);
+            target.char_start = target.char_start.min(op_cs);
+            target.char_end = target.char_end.max(op_ce);
+            target.recompute_metrics();
+            consumed[i] = true;
+        }
+    }
+
+    // Pass 3: Emit text with geometric superscript `^{...}` and subscript `_{...}`
+    // markers (while still stripping prose footnote superscripts in Content mode).
+    let mut lines: Vec<Line> = Vec::with_capacity(merged.len());
+    for (idx, rl) in merged.into_iter().enumerate() {
+        if consumed[idx] {
+            continue;
+        }
+        let text = render_raw_line_with_scripts(&rl, strip_superscript_cites);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            lines.push(Line {
+                char_start: rl.char_start,
+                char_end: rl.char_end,
+                text: trimmed.to_string(),
+                bbox: rl.bbox,
+                median_h: rl.median_h,
+            });
+        }
+    }
+
+    // Pass 4: Assemble piecewise `{` equations (`N(v) = { 1 if v = s ; ... }`).
+    assemble_piecewise_equations(lines)
+}
+
+fn should_join_inline_fragment(prev: &RawLine, cur: &RawLine) -> bool {
+    let h = prev.median_h.max(cur.median_h).max(1.0);
+    let gap = cur.bbox.left - prev.bbox.right;
+    if gap < -0.8 * h || gap > 1.75 * h {
+        return false;
+    }
+    // Never join a standalone left-margin line number (`1`..`99`) onto an indented
+    // pseudocode/body line across a column gap.
+    let pt = prev.raw_text();
+    let prev_is_line_num = !pt.is_empty() && pt.len() <= 3 && pt.chars().all(|c| c.is_ascii_digit());
+    if prev_is_line_num && gap > 0.75 * h {
+        return false;
+    }
+    // Do not pull a piecewise brace `{` directly onto `N(v) =` yet; Pass 4
+    // handles piecewise braces together with all their stacked case rows.
+    let ct = cur.raw_text();
+    if ct == "{" && pt.ends_with('=') {
+        return false;
+    }
+    // Must sit vertically within the same line band (allowing superscripts,
+    // subscripts, and tall `CMEX10` delimiters).
+    let vert_ok = cur.bbox.top <= prev.bbox.bottom + 0.5 * h && cur.bbox.bottom >= prev.bbox.top - 0.55 * h;
+    if !vert_ok {
+        return false;
+    }
+    // Check baseline or center proximity so two separate rows of a stacked case
+    // or table don't merge.
+    let prev_cy = 0.5 * (prev.bbox.top + prev.bbox.bottom);
+    let cur_cy = 0.5 * (cur.bbox.top + cur.bbox.bottom);
+    let is_script = cur.median_h > 0.0 && prev.median_h > 0.0 && cur.median_h < prev.median_h * 0.85;
+    let is_tall_delim = matches!(pt.as_str(), "(" | ")" | "[" | "]" | "|")
+        || matches!(ct.as_str(), "(" | ")" | "[" | "]" | "|");
+    if is_script {
+        gap <= 1.25 * h && (cur_cy - prev_cy).abs() <= 0.95 * h
+    } else if is_tall_delim {
+        gap <= 1.75 * h && (cur_cy - prev_cy).abs() <= 1.2 * h
+    } else {
+        gap <= 1.25 * h && (cur_cy - prev_cy).abs() <= 0.65 * h
+    }
+}
+
+fn render_raw_line_with_scripts(rl: &RawLine, strip_superscript_cites: bool) -> String {
+    let mh = rl.median_h;
+    let mut baselines: Vec<f32> = rl
+        .items
+        .iter()
+        .filter_map(|(t, r)| {
+            let r = (*r)?;
+            (t.chars().any(|ch| ch.is_alphabetic()) && r.height() >= mh * 0.84).then_some(glyph_baseline(r))
+        })
+        .collect();
+    if baselines.is_empty() {
+        baselines = rl
+            .items
+            .iter()
+            .filter_map(|(_, r)| {
+                let r = (*r)?;
+                (r.height() >= mh * 0.84).then_some(glyph_baseline(r))
+            })
+            .collect();
+    }
+    let line_baseline = if baselines.is_empty() {
+        glyph_baseline(rl.bbox)
+    } else {
+        median(&mut baselines)
+    };
+    let baseline_bottom = line_baseline + 0.2 * mh;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Normal,
+        Sup,
+        Sub,
+        SubSup,
+    }
+
+    let mut text = String::new();
+    let mut mode = Mode::Normal;
+    let mut sub_h = mh * 0.73;
+    let mut sub_baseline = line_baseline;
+
+    let close_mode = |mode: &mut Mode, text: &mut String| {
+        match *mode {
+            Mode::Normal => {}
+            Mode::Sup | Mode::Sub => text.push('}'),
+            Mode::SubSup => text.push_str("}}"),
+        }
+        *mode = Mode::Normal;
+    };
+
+    for (i, (tok, rect)) in rl.items.iter().enumerate() {
+        if strip_superscript_cites
+            && mh > 2.0
+            && let Some(r) = *rect
+            && is_superscript_marker(tok, r, mh, baseline_bottom, &rl.items, i)
+        {
+            continue;
+        }
+
+        let Some(r) = *rect else {
+            // Space token: keep inside an active subscript only if the next glyph
+            // continues the subscript (e.g. `i = 1`), otherwise close the script.
+            let next_is_sub = mode == Mode::Sub
+                && rl.items[i + 1..]
+                    .iter()
+                    .find(|(t, _)| !t.trim().is_empty())
+                    .and_then(|(t, rr)| rr.map(|rb| is_math_subscript_glyph(t, rb, mh, line_baseline)))
+                    .unwrap_or(false);
+            if next_is_sub {
+                text.push_str(tok);
+            } else {
+                close_mode(&mut mode, &mut text);
+                text.push_str(tok);
+            }
+            continue;
+        };
+
+        if mh > 2.0 {
+            let gb = glyph_baseline(r);
+            // Nested superscript inside an active subscript (`∑_{(u,v)∈E^s}`):
+            // smaller scriptscript glyph raised above the subscript's own baseline.
+            if matches!(mode, Mode::Sub | Mode::SubSup)
+                && r.height() < sub_h * 0.86
+                && gb < sub_baseline - sub_h * 0.12
+                && is_script_token(tok)
+            {
+                if mode == Mode::Sub {
+                    text.push_str("^{");
+                    mode = Mode::SubSup;
+                }
+                text.push_str(tok);
+                continue;
+            }
+            if mode == Mode::SubSup {
+                text.push('}');
+                mode = Mode::Sub;
+            }
+
+            if is_math_superscript_glyph(tok, r, mh, line_baseline)
+                && (mode == Mode::Sup || has_math_script_base(&rl.items, i, r, mh, true))
+            {
+                if mode != Mode::Sup {
+                    close_mode(&mut mode, &mut text);
+                    text.push_str("^{");
+                    mode = Mode::Sup;
+                }
+                text.push_str(tok);
+                continue;
+            }
+
+            if is_math_subscript_glyph(tok, r, mh, line_baseline)
+                && (mode == Mode::Sub || has_math_script_base(&rl.items, i, r, mh, false))
+            {
+                if mode != Mode::Sub {
+                    close_mode(&mut mode, &mut text);
+                    text.push_str("_{");
+                    mode = Mode::Sub;
+                    sub_h = r.height();
+                    sub_baseline = gb;
+                }
+                text.push_str(tok);
+                continue;
+            }
+        }
+
+        close_mode(&mut mode, &mut text);
+        text.push_str(tok);
+    }
+    close_mode(&mut mode, &mut text);
+    text
+}
+
+fn is_script_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '+' | '-' | '−' | '*' | '∗' | '⊤' | '⊥' | '=' | '∈' | '∉' | '≤' | '≥' | '≠' | '→' | '(' | ')' | ',' | '′' | '∞'
+                )
+        })
+}
+
+fn is_math_superscript_glyph(tok: &str, r: BBox, mh: f32, line_baseline: f32) -> bool {
+    if !is_script_token(tok) {
+        return false;
+    }
+    let smaller = r.height() < mh * 0.84;
+    let raised = glyph_baseline(r) < line_baseline - mh * 0.14;
+    smaller && raised
+}
+
+fn is_math_subscript_glyph(tok: &str, r: BBox, mh: f32, line_baseline: f32) -> bool {
+    if !is_script_token(tok) {
+        return false;
+    }
+    let smaller = r.height() < mh * 0.84;
+    let lowered = glyph_baseline(r) > line_baseline + mh * 0.08;
+    smaller && lowered
+}
+
+fn has_math_script_base(items: &[(String, Option<BBox>)], idx: usize, cur_r: BBox, mh: f32, is_sup: bool) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    // Find the immediately preceding non-empty glyph.
+    let mut k = idx;
+    let mut saw_space = false;
+    while k > 0 {
+        k -= 1;
+        let (t, r) = &items[k];
+        if t.trim().is_empty() {
+            saw_space = true;
+            continue;
+        }
+        let Some(pr) = *r else { return false };
+        let gap = cur_r.left - pr.right;
+        if gap > 0.75 * mh {
+            return false;
+        }
+        // Big operators (`∑`, `∏`, `∫`) can have a slightly wider gap to their subscript.
+        if matches!(t.as_str(), "∑" | "∏" | "∫" | "∬" | "∮" | "⋃" | "⋂") {
+            return true;
+        }
+        if saw_space && gap > 0.45 * mh {
+            return false;
+        }
+        let last_ch = t.chars().next_back().unwrap_or(' ');
+        if last_ch.is_alphanumeric() || matches!(last_ch, ')' | ']' | '|') {
+            // For superscripts after a multi-letter lowercase English word (not a math
+            // unit like `m/s` or `cm` or `log`), avoid tagging stray small glyphs.
+            if is_sup && !last_ch.is_ascii_digit() {
+                let mut letters = 0usize;
+                let mut p = k + 1;
+                while p > 0 {
+                    p -= 1;
+                    let pt = items[p].0.as_str();
+                    if pt.trim().is_empty() {
+                        break;
+                    }
+                    if pt.chars().all(|c| c.is_ascii_lowercase()) {
+                        letters += pt.chars().count();
+                    } else {
+                        break;
+                    }
+                }
+                if letters >= 4 {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+/// Reconstructs piecewise equations of the form `N(v) = { case1 ; case2 }` where
+/// LaTeX places a tall `{` brace to the right of `lhs =` with 2–5 stacked rows.
+fn assemble_piecewise_equations(lines: Vec<Line>) -> Vec<Line> {
+    let n = lines.len();
+    let mut consumed = vec![false; n];
+    let mut out: Vec<Line> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if consumed[i] {
+            continue;
+        }
+        // Look for `lhs =` followed shortly by a standalone `{` brace line.
+        let lt = lines[i].text.trim();
+        let brace_idx = if lt.ends_with('=') {
+            (i + 1..n.min(i + 4)).find(|&j| !consumed[j] && lines[j].text.trim() == "{")
+        } else {
+            None
+        };
+
+        if let Some(bi) = brace_idx {
+            let brace_box = lines[bi].bbox;
+            let h = lines[i].median_h.max(8.0);
+            let y_lo = brace_box.top - 2.6 * h;
+            let y_hi = brace_box.bottom + 2.6 * h;
+            let mut case_indices: Vec<usize> = (0..n)
+                .filter(|&j| {
+                    j != i
+                        && j != bi
+                        && !consumed[j]
+                        && lines[j].bbox.left >= brace_box.left - 0.5 * h
+                        && lines[j].bbox.top >= y_lo
+                        && lines[j].bbox.bottom <= y_hi
+                })
+                .collect();
+
+            if !case_indices.is_empty() && case_indices.len() <= 10 {
+                // Sort case fragments top-to-bottom by vertical center (grouping
+                // fragments on the same row within 0.65 * h), then left-to-right.
+                case_indices.sort_by(|&a, &b| {
+                    let ba = lines[a].bbox;
+                    let bb = lines[b].bbox;
+                    let ca = 0.5 * (ba.top + ba.bottom);
+                    let cb = 0.5 * (bb.top + bb.bottom);
+                    if (ca - cb).abs() <= 0.65 * h {
+                        ba.left.total_cmp(&bb.left)
+                    } else {
+                        ca.total_cmp(&cb)
+                    }
+                });
+
+                // Group fragments sharing the same visual row inside the brace.
+                let mut rows: Vec<(f32, String)> = Vec::new();
+                for &ci in &case_indices {
+                    let cb = lines[ci].bbox;
+                    let cy = 0.5 * (cb.top + cb.bottom);
+                    let ct = lines[ci].text.trim();
+                    let same_row = rows.last().is_some_and(|&(row_cy, _)| (row_cy - cy).abs() <= 0.65 * h);
+                    if same_row {
+                        let (_, rt) = rows.last_mut().unwrap();
+                        rt.push(' ');
+                        rt.push_str(ct);
+                    } else {
+                        rows.push((cy, ct.to_string()));
+                    }
+                }
+
+                let mut combined = lt.to_string();
+                combined.push(' ');
+                for (ri, (_, row_text)) in rows.iter().enumerate() {
+                    if ri > 0 {
+                        combined.push_str("; or ");
+                    }
+                    combined.push_str(row_text.trim());
+                }
+
+                let mut bbox = lines[i].bbox;
+                bbox.union(brace_box);
+                let mut char_start = lines[i].char_start.min(lines[bi].char_start);
+                let mut char_end = lines[i].char_end.max(lines[bi].char_end);
+                consumed[bi] = true;
+                for &ci in &case_indices {
+                    bbox.union(lines[ci].bbox);
+                    char_start = char_start.min(lines[ci].char_start);
+                    char_end = char_end.max(lines[ci].char_end);
+                    consumed[ci] = true;
+                }
+
+                out.push(Line {
+                    char_start,
+                    char_end,
+                    text: combined,
+                    bbox,
+                    median_h: lines[i].median_h,
+                });
+                consumed[i] = true;
+                continue;
+            }
+        }
+
+        out.push(Line {
+            char_start: lines[i].char_start,
+            char_end: lines[i].char_end,
+            text: lines[i].text.clone(),
+            bbox: lines[i].bbox,
+            median_h: lines[i].median_h,
+        });
+        consumed[i] = true;
+    }
+
+    out
 }
 
 /// True when `tok` is an elevated, smaller-font superscript footnote or citation
@@ -541,8 +1029,12 @@ fn group_blocks(page: usize, lines: Vec<Line>) -> Vec<PageBlock> {
                         && !ends_sentence(lt);
                     return looks_like_wrapped_heading;
                 }
-                // Don't glue a code line onto a prose line or vice versa.
-                if looks_like_code_line(pt) != looks_like_code_line(lt) {
+                // Don't glue a code line onto a prose line or vice versa, and keep
+                // individual pseudocode statements on their own spoken units.
+                if looks_like_code_line(pt) != looks_like_code_line(lt)
+                    || looks_like_pseudocode_line(pt)
+                    || looks_like_pseudocode_line(lt)
+                {
                     return false;
                 }
                 let block_left = grp.iter().map(|l| l.bbox.left).fold(f32::INFINITY, f32::min);
@@ -652,15 +1144,19 @@ fn plan_everything(pages: &[PageInput<'_>]) -> Vec<SpeechUnit> {
         let lines = extract_lines(page.chars, false);
         let blocks = group_blocks(page_idx, lines);
         for block in blocks {
-            let cleaned = normalize_speech_text(&block.text, false);
-            if !has_speakable_content(&cleaned) {
+            let raw_clean = clean_source_text(&block.text, false);
+            if !has_speakable_content(&raw_clean) {
                 continue;
             }
             let span = block_span(&block);
-            for sent in split_sentences(&cleaned) {
-                if has_speakable_content(&sent) {
+            for raw_sent in split_sentences(&raw_clean) {
+                let spoken = crate::read_math::speak_math(&raw_sent);
+                if has_speakable_content(&spoken) {
+                    let has_math = crate::read_math::contains_math_or_symbols(&raw_sent);
                     units.push(SpeechUnit {
-                        text: sent,
+                        text: spoken,
+                        raw_text: raw_sent,
+                        has_math,
                         page: page_idx,
                         spans: vec![span.clone()],
                         kind: UnitKind::Raw,
@@ -849,8 +1345,8 @@ fn plan_content(pages: &[PageInput<'_>]) -> Vec<SpeechUnit> {
                 continue;
             }
 
-            // Dense numeric tables or standalone display equations.
-            if looks_like_numeric_table(text) || looks_like_display_equation(text) {
+            // Dense numeric tables (keep mathematical equations so Read Aloud speaks them).
+            if looks_like_numeric_table(text) {
                 continue;
             }
 
@@ -1134,33 +1630,49 @@ fn assemble_units(blocks: Vec<KeptBlock>) -> Vec<SpeechUnit> {
 
     let mut units = Vec::new();
     for blk in merged {
-        let mut cleaned = normalize_speech_text(&blk.text, true);
+        let mut raw_clean = clean_source_text(&blk.text, true);
         if blk.kind == UnitKind::Heading {
-            cleaned = strip_leading_section_number(&cleaned).to_string();
+            raw_clean = strip_leading_section_number(&raw_clean).to_string();
         }
-        if !has_speakable_content(&cleaned) {
+        if !has_speakable_content(&raw_clean) {
             continue;
         }
         let first_page = blk.spans.first().map_or(0, |s| s.page);
         match blk.kind {
             UnitKind::Title | UnitKind::Heading => {
+                let spoken = crate::read_math::speak_math(&raw_clean);
+                if !has_speakable_content(&spoken) {
+                    continue;
+                }
+                let has_math = crate::read_math::contains_math_or_symbols(&raw_clean);
                 units.push(SpeechUnit {
-                    text: cleaned,
+                    text: spoken,
+                    raw_text: raw_clean,
+                    has_math,
                     page: first_page,
                     spans: blk.spans,
                     kind: blk.kind,
                 });
             }
             UnitKind::Paragraph | UnitKind::Raw => {
-                let sentences = split_sentences(&cleaned);
+                let sentences = split_sentences(&raw_clean);
                 let total_sents = sentences.len().max(1);
-                for (si, sent) in sentences.into_iter().enumerate() {
-                    if !has_speakable_content(&sent) {
+                for (si, raw_sent) in sentences.into_iter().enumerate() {
+                    let spoken = crate::read_math::speak_math(&raw_sent);
+                    if !has_speakable_content(&spoken) {
                         continue;
                     }
+                    let has_math = crate::read_math::contains_math_or_symbols(&raw_sent);
                     let spans = slice_spans_for_sentence(&blk.spans, si, total_sents);
                     let page = spans.first().map_or(first_page, |s| s.page);
-                    units.push(SpeechUnit { text: sent, page, spans, kind: blk.kind });
+                    units.push(SpeechUnit {
+                        text: spoken,
+                        raw_text: raw_sent,
+                        has_math,
+                        page,
+                        spans,
+                        kind: blk.kind,
+                    });
                 }
             }
         }
@@ -1438,7 +1950,7 @@ fn looks_like_code_line(line: &str) -> bool {
     }
     const CODE_MARKERS: &[&str] = &[
         "scf.", "memref.", "vector.", "arith.", "linalg.", "func.", "llvm.", "^bb", "// ", "/*", "*/", "&&", "||",
-        "-> (", "};", ": index", ": f64", ": f32", ": i32", ": i64", "return ", "#include",
+        "-> (", "};", ": index", ": f64", ": f32", ": i32", ": i64", "#include",
     ];
     if CODE_MARKERS.iter().any(|m| t.contains(m)) {
         return true;
@@ -1470,6 +1982,40 @@ fn looks_like_code_block(b: &PageBlock) -> bool {
     false
 }
 
+fn looks_like_pseudocode_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || ends_sentence(t) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("for each ")
+        || lower.starts_with("for all ")
+        || lower.starts_with("while ")
+        || lower.starts_with("return ")
+        || lower.starts_with("if ")
+        || lower.starts_with("else")
+        || lower.starts_with("sort ")
+        || lower.starts_with("build ")
+    {
+        return true;
+    }
+    // Algorithm header or call like `Short-Graph(G, w, s)` or `Dijkstra(G, w, s)`.
+    if t.ends_with(')')
+        && let Some(paren) = t.find('(')
+    {
+        let head = t[..paren].trim();
+        if !head.is_empty()
+            && !head.contains(' ')
+            && head.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return true;
+        }
+    }
+    // Short assignment statement (`E^{s} = ∅`, `v.N = 0`, `(d_{s}, π_{s}) = Dijkstra(...)`).
+    (t.contains(" = ") || t.contains(" == ")) && t.split_whitespace().count() <= 14
+}
+
 fn looks_like_display_equation(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -1494,12 +2040,15 @@ fn looks_like_display_equation(text: &str) -> bool {
             (0x1D400..=0x1D7FF).contains(&cp)
                 || matches!(
                     c,
-                    '=' | '+' | '−' | '×' | '·' | '⊗' | '⊕' | '⊖' | '≤' | '≥' | '≠' | '∑' | '∏' | '∫' | '∀' | '∃' | '∈' | '→' | '↦' | '⊤' | '⊥' | 'λ' | 'τ' | 'σ' | 'α' | 'β' | 'γ' | 'δ'
+                    '=' | '+' | '−' | '×' | '·' | '⊗' | '⊕' | '⊖' | '≤' | '≥' | '≠' | '∑' | '∏' | '∫' | '∀' | '∃' | '∈' | '∉' | '∪' | '∩' | '⊂' | '⊆' | '∅' | '∞' | '→' | '↦' | '⊤' | '⊥' | 'λ' | 'τ' | 'σ' | 'α' | 'β' | 'γ' | 'δ' | 'π' | '|'
                 )
         })
-        .count();
-    // Standalone formula: math symbols present and very few real English prose words.
-    math_chars >= 2 && english_words <= 2 && tokens.len() <= 20
+        .count()
+        + usize::from(t.contains("^{"))
+        + usize::from(t.contains("_{"));
+    // Standalone formula or assignment: math symbols present and very few prose words.
+    (math_chars >= 2 && english_words <= 3 && tokens.len() <= 24)
+        || (t.contains(" = ") && english_words <= 2 && tokens.len() <= 12)
 }
 
 fn looks_like_boilerplate(text: &str) -> bool {
@@ -1728,6 +2277,10 @@ fn has_following_body(blocks: &[PageBlock], idx: usize, body_h: f32) -> bool {
 
 fn is_short_noise_fragment(b: &PageBlock, body_h: f32, page_w: f32) -> bool {
     let t = b.text.trim();
+    // Preserve mathematical equations, asymptotic expressions, and clean pseudocode statements.
+    if looks_like_display_equation(t) || looks_like_pseudocode_line(t) {
+        return false;
+    }
     let words = b.word_count();
     let has_period = ends_sentence(t);
     // Standalone number or metric label (`304.`, `746.`, `1458.`, `Insn.`, `1.08×`).
@@ -1755,6 +2308,9 @@ fn is_short_noise_fragment(b: &PageBlock, body_h: f32, page_w: f32) -> bool {
 }
 
 fn looks_like_numeric_table(text: &str) -> bool {
+    if looks_like_display_equation(text) {
+        return false;
+    }
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() < 4 {
         return false;
@@ -1763,14 +2319,8 @@ fn looks_like_numeric_table(text: &str) -> bool {
     if non_ws == 0 {
         return false;
     }
-    let num_sym: usize = text
-        .chars()
-        .filter(|c| {
-            c.is_ascii_digit()
-                || matches!(c, '=' | '+' | '<' | '>' | '%' | '×' | '±' | '≤' | '≥' | '∑' | '∫' | '→' | '|' | '{' | '}')
-        })
-        .count();
-    if num_sym * 100 / non_ws >= 38 {
+    let digits: usize = text.chars().filter(char::is_ascii_digit).count();
+    if digits >= 6 && digits * 100 / non_ws >= 42 {
         return true;
     }
     // Table metric header/data rows (e.g. "Implementation Melem/s × Melem/s × parasail_striped 2611.8 ...").
@@ -1813,8 +2363,13 @@ fn continues_sentence(prev: &str, next: &str) -> bool {
     if ends_sentence(p) || p.ends_with(':') {
         return false;
     }
+    // Keep individual pseudocode statements separated so each line is read with a natural pause.
+    if looks_like_pseudocode_line(p) || looks_like_pseudocode_line(n) {
+        return false;
+    }
     let next_first = n.chars().next().unwrap();
     next_first.is_lowercase()
+        || looks_like_display_equation(n)
         || p.ends_with('-')
         || p.ends_with('\u{00AD}')
         || p.ends_with(',')
@@ -1841,7 +2396,10 @@ fn expand_ligatures(s: &str) -> String {
     out
 }
 
-fn normalize_speech_text(raw: &str, strip_citations: bool) -> String {
+/// Cleans extracted source text (ligatures, citations in Content mode, stray PDF
+/// glyphs, dashes, quotes) while preserving mathematical symbols and geometric
+/// `^{...}` / `_{...}` markers for either deterministic or hybrid-LLM verbalization.
+fn clean_source_text(raw: &str, strip_citations: bool) -> String {
     let expanded = expand_ligatures(raw);
     let mut s = if strip_citations {
         strip_all_citations(&expanded)
@@ -1864,8 +2422,6 @@ fn normalize_speech_text(raw: &str, strip_citations: bool) -> String {
     s = replace_en_dashes(&s);
     s = s
         .replace('—', ", ")
-        .replace('×', " times ")
-        .replace('…', "...")
         .replace(['•', '▪', '◦', '‣'], " ")
         .replace(['“', '”'], "\"")
         .replace(['‘', '’'], "'");
@@ -1903,6 +2459,12 @@ fn normalize_speech_text(raw: &str, strip_citations: bool) -> String {
     out.trim().to_string()
 }
 
+#[cfg(test)]
+fn normalize_speech_text(raw: &str, strip_citations: bool) -> String {
+    let cleaned = clean_source_text(raw, strip_citations);
+    crate::read_math::speak_math(&cleaned)
+}
+
 /// Replaces en-dash (`–`) with `" to "` only for numeric ranges (`15–20`, `1.5–2.0`),
 /// and with `"-"` between words/names (`Needleman–Wunsch` → `Needleman-Wunsch`,
 /// `VecRec–generated` → `VecRec-generated`).
@@ -1937,17 +2499,57 @@ fn replace_en_dashes(s: &str) -> String {
 ///   `Smith et al. (2024)` → `Smith et al.`
 /// - Unicode superscript digits (`¹`, `²`, `³`, `⁴`..`⁹`, `⁰`) attached to words.
 pub fn strip_all_citations(s: &str) -> String {
-    // 1. Strip Unicode superscript digit characters (`⁰¹²³⁴⁵⁶⁷⁸⁹`).
-    let no_sup: String = s
-        .chars()
-        .filter(|&c| !matches!(c, '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹'))
-        .collect();
+    // 1. Strip Unicode superscript footnote digits (`kernel¹.`, `method²⁻⁴`) attached
+    //    to prose words or punctuation, while keeping math exponents (`x²`, `10⁶`, `m/s²`).
+    let no_sup = strip_prose_superscript_digits(s);
 
     // 2. Strip square-bracket citations `[...]`.
     let no_brackets = strip_bracket_citations(&no_sup);
 
     // 3. Strip parenthetical citations `(...)`.
     strip_paren_citations(&no_brackets)
+}
+
+fn strip_prose_superscript_digits(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < n {
+        if matches!(chars[i], '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹') {
+            let start = i;
+            while i < n && matches!(chars[i], '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹') {
+                i += 1;
+            }
+            // Check preceding context: strip only when following a multi-letter
+            // lowercase word (>= 3 letters, excluding SI units like `cm`/`mm`/`km`)
+            // or sentence punctuation, NOT after digits (`10⁶`), single variables (`x²`),
+            // slashes (`m/s²`), or closing parens (`(a+b)²`).
+            let prev = out.chars().next_back();
+            let is_prose_footnote = if prev.is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | '"' | '”' | '’')) {
+                true
+            } else if prev.is_some_and(|c| c.is_ascii_lowercase()) {
+                let word = out
+                    .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '/')
+                    .next()
+                    .unwrap_or("");
+                word.len() >= 3
+                    && !word.contains('/')
+                    && !matches!(word, "cm" | "mm" | "km" | "nm" | "ms" | "ns" | "kg" | "mg" | "sec")
+            } else {
+                false
+            };
+            if !is_prose_footnote {
+                for &c in &chars[start..i] {
+                    out.push(c);
+                }
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn strip_bracket_citations(s: &str) -> String {
@@ -2210,7 +2812,9 @@ pub fn split_sentences(text: &str) -> Vec<String> {
                 let slice = &text[start..end_byte];
                 let lower_slice = slice.to_ascii_lowercase();
                 let is_abbrev = ch == '.'
-                    && (ABBREVS.iter().any(|a| lower_slice.ends_with(a)) || ends_with_single_initial(slice));
+                    && (ABBREVS.iter().any(|a| lower_slice.ends_with(a))
+                        || ends_with_single_initial(slice)
+                        || ends_with_list_number(slice));
                 let is_decimal = ch == '.'
                     && i > 0
                     && chars[i - 1].1.is_ascii_digit()
@@ -2242,7 +2846,36 @@ fn ends_with_single_initial(slice: &str) -> bool {
     let mut rev = without_dot.chars().rev();
     let Some(letter) = rev.next() else { return false };
     let before = rev.next();
-    letter.is_ascii_uppercase() && before.is_none_or(|c| c.is_whitespace() || c == '.')
+    if !(letter.is_ascii_uppercase() && before.is_none_or(|c| c.is_whitespace() || c == '.')) {
+        return false;
+    }
+    // Member field ending a sentence (`stored as v.N.`) is NOT a person initial.
+    if before == Some('.') {
+        let before_dot = without_dot[..without_dot.len() - letter.len_utf8() - 1].chars().next_back();
+        if before_dot.is_some_and(|c| c.is_ascii_lowercase()) {
+            return false;
+        }
+    }
+    // Single uppercase math variables at the end of a sentence (`size of V.`,
+    // `in V.`, `∈ V.`, `→ Z.`, `v dot N.`, `on G.`, `from E to Z.`) are NOT person initials.
+    let prefix = without_dot[..without_dot.len() - letter.len_utf8()].trim_end();
+    let prev_word = prefix.split_whitespace().last().unwrap_or("");
+    if matches!(
+        prev_word.to_ascii_lowercase().as_str(),
+        "of" | "in" | "to" | "on" | "is" | "at" | "by" | "for" | "dot" | "sub" | "superscript" | "from" | "equals" | "plus" | "minus" | "times" | "union" | "intersect" | "and" | "or"
+    ) || prev_word.chars().next_back().is_some_and(|c| matches!(c, '∈' | '∉' | '→' | '=' | '≠' | '≤' | '≥' | '<' | '>' | '+' | '−' | '∪' | '∩'))
+    {
+        return false;
+    }
+    true
+}
+
+/// True when `slice` is just a leading problem/list number like `"1."` or `"12."`
+/// so `"1. The single-source..."` stays one sentence instead of splitting after `"1."`.
+fn ends_with_list_number(slice: &str) -> bool {
+    let t = slice.trim();
+    let Some(core) = t.strip_suffix('.') else { return false };
+    !core.is_empty() && core.len() <= 3 && core.chars().all(|c| c.is_ascii_digit())
 }
 
 fn push_capped(out: &mut Vec<String>, s: &str, max_chars: usize) {
@@ -2380,22 +3013,24 @@ mod tests {
     #[test]
     fn strips_all_citation_formats_but_keeps_prose_and_indexing() {
         let s = "Prior compilers [1, 2–4] and frameworks [Kjo17; Bik22] by Blelloch (1990) and others (Smith et al., 2024; see Lee 2021) access B[i, k] in kernel¹.";
+        assert!(strip_all_citations(s).contains("B[i, k]"));
         let cleaned = normalize_speech_text(s, true);
         assert_eq!(
             cleaned,
-            "Prior compilers and frameworks by Blelloch and others access B[i, k] in kernel."
+            "Prior compilers and frameworks by Blelloch and others access B of i, k in kernel."
         );
 
         let dash_and_misc = "Needleman–Wunsch runs Blelloch [4]-style alignment in 15–20 cycles ( 2, 4)  □";
         assert_eq!(
             normalize_speech_text(dash_and_misc, true),
-            "Needleman-Wunsch runs Blelloch-style alignment in 15 to 20 cycles (2, 4)"
+            "Needleman-Wunsch runs Blelloch-style alignment in 15 to 20 cycles 2, 4"
         );
 
         let lengthy_and_glued = "Workloads such as SpGEMM [2, 11, 14, 19, 20, 23, 31, 32, 37, 40, 44, 48, 50, 51, 53, 56, 58, 61, 63–65, 71, 73, 74] follow the setup procedure[54, 57] on A[45, 66] while keeping A[0, 1] and buf[16].";
+        assert!(strip_all_citations(lengthy_and_glued).contains("A[0, 1] and buf[16]"));
         assert_eq!(
             normalize_speech_text(lengthy_and_glued, true),
-            "Workloads such as SpGEMM follow the setup procedure on A while keeping A[0, 1] and buf[16]."
+            "Workloads such as SpGEMM follow the setup procedure on A while keeping A of 0, 1 and buf of 16."
         );
 
         // Prose mentioning inline IR identifiers must NOT be misclassified as a code listing.
@@ -2498,5 +3133,53 @@ mod tests {
         assert_eq!(unit_for_page(&units, 0), Some(0));
         assert_eq!(unit_for_char(&units, 0, 2), Some(0));
         assert_eq!(unit_for_point(&units, 0, 80.0, 124.0), Some(0));
+    }
+
+    #[test]
+    fn reconstructs_geometric_math_scripts_and_display_equations() {
+        let mut p1 = Vec::new();
+        // Body text line introducing a display equation.
+        add_line(&mut p1, "We define the set of short edges by letting", 50.0, 100.0, 10.9);
+        // Display equation with geometric superscript `E^s` split by `\n` (as LaTeX PDFs emit).
+        // Normal baseline y0 = 130.0 (top = 121.28, bottom = 132.18, h = 10.9).
+        p1.push(TextChar { text: "E".into(), rect: Some([180.0, 121.28, 188.0, 132.18]) });
+        p1.push(TextChar { text: "\n".into(), rect: None });
+        // Raised 7.97pt superscript `s` (baseline y0 - 4.0 = 126.0, top = 119.62, bottom = 127.59).
+        p1.push(TextChar { text: "s".into(), rect: Some([188.5, 119.62, 193.0, 127.59]) });
+        p1.push(TextChar { text: " ".into(), rect: None });
+        let mut x = 197.0;
+        for ch in "= {(u, v) ∈ E | (u, v) is short}.".chars() {
+            if ch == ' ' {
+                p1.push(TextChar { text: " ".into(), rect: None });
+                x += 3.2;
+            } else {
+                p1.push(TextChar { text: ch.into(), rect: Some([x, 121.28, x + 5.5, 132.18]) });
+                x += 5.5;
+            }
+        }
+        p1.push(TextChar { text: "\n".into(), rect: None });
+        // Sentence with geometric subscript `d_s(t) == ∞`.
+        p1.push(TextChar { text: "d".into(), rect: Some([50.0, 151.28, 56.0, 162.18]) });
+        p1.push(TextChar { text: "s".into(), rect: Some([56.2, 155.62, 60.5, 163.59]) });
+        let mut x2 = 61.0;
+        for ch in "(t) == ∞.".chars() {
+            if ch == ' ' {
+                p1.push(TextChar { text: " ".into(), rect: None });
+                x2 += 3.2;
+            } else {
+                p1.push(TextChar { text: ch.into(), rect: Some([x2, 151.28, x2 + 5.5, 162.18]) });
+                x2 += 5.5;
+            }
+        }
+        p1.push(TextChar { text: "\n".into(), rect: None });
+
+        let pages = [PageInput { width: 612.0, height: 792.0, chars: &p1 }];
+        let units = plan_document(&pages, ReadMode::Content);
+        let joined: String = units.iter().map(|u| u.text.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(
+            joined.contains("We define the set of short edges by letting E superscript s equals the set of all u, v in E, such that u, v is short."),
+            "unexpected joined: {joined}"
+        );
+        assert!(joined.contains("d sub s of t equals infinity."), "unexpected joined: {joined}");
     }
 }

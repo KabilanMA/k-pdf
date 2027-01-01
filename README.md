@@ -131,6 +131,7 @@ Click any feature to see how it works in the [guide](https://kabilanma.github.io
 - **Clean up handwritten and scanned PDFs** — the sparkle button in the toolbar (or **Clean up scanned pages…** in the ⋯ menu) shows the document's pages as they are; pick a look for the ones that need it (**Apply to…** gives several pages the same look, like "1, 3-5" or all of them) and click **Apply**. The cleaned pages replace the old ones and you're back in the document with every other tool; Ctrl+Z undoes it. A blotchy, faint or grayish scan becomes clear and crisp. With **Handwriting** on, light pen and pencil strokes are darkened so every word is readable, the paper turns white, and a notebook's ruled lines stay light (and are left out entirely in black and white).
 - **Crop** — one page, several, or all of them to the same area.
 - **Rotate** — turn one page, a list of pages (like "1, 3-5"), or all of them.
+- **Watermarks, headers & footers, and page numbers** — stamp diagonal, tiled, or image watermarks (over or behind content with adjustable opacity), add headers and footers with `{page}`, `{total}`, `{date}`, and `{title}` placeholders and optional divider lines, or add page numbers (Arabic, Roman, or alternating outside margins for two-sided printing) with a live preview and single-step undo.
 - **Redact** — black out text, images or areas for good. Select some text and click **Redact** to mark it, or drag over any area. The text under the box is removed from the file, not just covered.
 - **Present** — show the pages as full-screen slides with smooth fades between them, plus a presenter view with the next slide, your comments as speaker notes, and a timer. With two screens, the slides go on one and the presenter view on your main screen; you can switch them.
 - **Print** — choose the printer, copies, which pages (all, the current one, a range like "1-3, 5", odd or even, in reverse), two-sided printing, several pages per sheet, scaling, paper size, black and white, and whether comments are printed, with a preview of each sheet. Unsaved changes are printed.
@@ -461,7 +462,7 @@ Planned work, roughly in order. Ideas and requests are welcome in the [issues](.
 - [x] More accurate colors (color profiles and smooth gradients)
 
 **Editing**
-- [ ] Watermarks, headers and footers, and page numbers
+- [x] Watermarks, headers and footers, and page numbers
 - [ ] Split a document, or save some of its pages as a new PDF
 - [ ] Edit sections (bookmarks) and document details such as title and author
 - [ ] Add or change a password

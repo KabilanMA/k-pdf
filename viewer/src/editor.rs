@@ -214,6 +214,52 @@ impl Editor {
         Ok(before)
     }
 
+    /// Stamps a watermark onto `pages` (0-based indices into the open file).
+    /// Returns the previous changes for single-step undo.
+    pub fn watermark(&mut self, pages: &[usize], wm: &pdfedit::Watermark) -> Result<Changes, String> {
+        let doc = self.doc.as_ref().ok_or("the document isn't open")?;
+        self.session = None;
+        let before = self.changes.clone();
+        if let Err(e) = pdfedit::add_watermark(doc, pages, wm, &mut self.changes) {
+            self.changes = before;
+            doc.set_overlay(&self.changes);
+            return Err(e.to_string());
+        }
+        self.texts.clear();
+        self.preview = None;
+        Ok(before)
+    }
+
+    /// Stamps headers and/or footers onto `pages`. Returns previous changes for undo.
+    pub fn header_footer(&mut self, pages: &[usize], hf: &pdfedit::HeaderFooter, total: usize) -> Result<Changes, String> {
+        let doc = self.doc.as_ref().ok_or("the document isn't open")?;
+        self.session = None;
+        let before = self.changes.clone();
+        if let Err(e) = pdfedit::add_header_footer(doc, pages, hf, Some(total), &mut self.changes) {
+            self.changes = before;
+            doc.set_overlay(&self.changes);
+            return Err(e.to_string());
+        }
+        self.texts.clear();
+        self.preview = None;
+        Ok(before)
+    }
+
+    /// Stamps page numbers onto `pages`. Returns previous changes for undo.
+    pub fn page_numbers(&mut self, pages: &[usize], pn: &pdfedit::PageNumbers, total: usize) -> Result<Changes, String> {
+        let doc = self.doc.as_ref().ok_or("the document isn't open")?;
+        self.session = None;
+        let before = self.changes.clone();
+        if let Err(e) = pdfedit::add_page_numbers(doc, pages, pn, Some(total), &mut self.changes) {
+            self.changes = before;
+            doc.set_overlay(&self.changes);
+            return Err(e.to_string());
+        }
+        self.texts.clear();
+        self.preview = None;
+        Ok(before)
+    }
+
     /// Makes a form edit (`k_pdf::edit::fields`). Returns the changes from
     /// before, for undo, and what the edit returned; on failure nothing is
     /// changed.
