@@ -622,56 +622,25 @@ fn apply_windows_update(
     on_stage(UpdateStage::Installing);
     let pid = std::process::id();
     let script_path = std::env::temp_dir().join(format!("k-pdf-update-{pid}.ps1"));
+    let log_path = state_dir().unwrap_or_else(std::env::temp_dir).join("update.log");
     let needs_uac = !is_dir_writable(install_dir);
 
-    let reopen_args = if reopen_files.is_empty() {
-        String::new()
-    } else {
-        let quoted: Vec<String> = reopen_files.iter().map(|p| format!("'{}'", ps_escape(p))).collect();
-        format!(" -ArgumentList @({})", quoted.join(", "))
-    };
-
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         try {{ Wait-Process -Id {pid} -Timeout 20 -ErrorAction SilentlyContinue }} catch {{}}\n\
-         Start-Sleep -Milliseconds 350\n\
-         $src = '{src}'\n\
-         $dst = '{dst}'\n\
-         $exe = '{exe}'\n\
-         $bak = \"$exe.old\"\n\
-         try {{\n\
-           if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}\n\
-           if (Test-Path -LiteralPath $exe) {{ Move-Item -LiteralPath $exe -Destination $bak -Force }}\n\
-           Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force\n\
-           if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}\n\
-         }} catch {{\n\
-           if ((Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $exe)) {{\n\
-             Move-Item -LiteralPath $bak -Destination $exe -Force -ErrorAction SilentlyContinue\n\
-           }}\n\
-           exit 1\n\
-         }}\n\
-         Remove-Item -LiteralPath '{staging}' -Recurse -Force -ErrorAction SilentlyContinue\n\
-         Start-Process -FilePath $exe{reopen_args}\n\
-         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
-        src = ps_escape(&pkg_dir),
-        dst = ps_escape(install_dir),
-        exe = ps_escape(exe),
-        staging = ps_escape(staging),
-    );
+    let script = build_windows_update_script(pid, &pkg_dir, install_dir, exe, staging, &log_path, reopen_files);
     std::fs::write(&script_path, script).map_err(|e| format!("Could not write Windows update helper: {e}"))?;
 
     if needs_uac {
         let mut cmd = Command::new("powershell");
+        let runas_args = format!(
+            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
+            ps_escape(&script_path)
+        );
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &format!(
-                "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'",
-                ps_escape(&script_path)
-            ),
+            &format!("Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '{runas_args}'"),
         ]);
         spawn_detached(&mut cmd).map_err(|e| format!("Could not start elevated updater: {e}"))?;
     } else {
@@ -682,6 +651,97 @@ fn apply_windows_update(
     }
 
     Ok(UpdateStage::ReadyToRestart { relaunch_exe: exe.to_path_buf(), handoff_started: true })
+}
+
+fn build_windows_update_script(
+    pid: u32,
+    pkg_dir: &Path,
+    install_dir: &Path,
+    exe: &Path,
+    staging: &Path,
+    log_path: &Path,
+    reopen_files: &[PathBuf],
+) -> String {
+    // Wrap each reopened file path in double quotes inside single-quoted PS strings
+    // so PowerShell 5.1 `Start-Process -ArgumentList` preserves spaces in paths.
+    let reopen_args = if reopen_files.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = reopen_files.iter().map(|p| format!("'\"{}\"'", ps_escape(p))).collect();
+        format!(" -ArgumentList @({})", quoted.join(", "))
+    };
+
+    // Copy files individually with `.NET` `[System.IO.File]::Copy(..., $true)`
+    // instead of `Copy-Item -Recurse` (which in PowerShell 5.1 fails or nests
+    // `models\models` when `$dst\models` already exists) and retry briefly so
+    // lingering antivirus/OS locks after process exit never trigger a rollback.
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $src = '{src}'\n\
+         $dst = '{dst}'\n\
+         $exe = '{exe}'\n\
+         $bak = \"$exe.{pid}.old\"\n\
+         $log = '{log}'\n\
+         function Write-Log($msg) {{\n\
+           try {{\n\
+             $lp = Split-Path -Parent $log\n\
+             if ($lp -and -not (Test-Path -LiteralPath $lp)) {{ [System.IO.Directory]::CreateDirectory($lp) | Out-Null }}\n\
+             Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format 's') + '] ' + $msg) -ErrorAction SilentlyContinue\n\
+           }} catch {{}}\n\
+         }}\n\
+         function Copy-WithRetry($from, $to) {{\n\
+           $parent = Split-Path -Parent $to\n\
+           if ($parent -and -not (Test-Path -LiteralPath $parent)) {{ [System.IO.Directory]::CreateDirectory($parent) | Out-Null }}\n\
+           for ($i = 0; $i -lt 25; $i++) {{\n\
+             try {{\n\
+               [System.IO.File]::Copy($from, $to, $true)\n\
+               return\n\
+             }} catch {{\n\
+               if ($i -eq 24) {{ throw }}\n\
+               Start-Sleep -Milliseconds 250\n\
+             }}\n\
+           }}\n\
+         }}\n\
+         Write-Log \"Updating PID {pid}: $src -> $dst\"\n\
+         try {{ Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue }} catch {{}}\n\
+         Start-Sleep -Milliseconds 400\n\
+         try {{\n\
+           if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}\n\
+           if (Test-Path -LiteralPath $exe) {{\n\
+             for ($i = 0; $i -lt 25; $i++) {{\n\
+               try {{\n\
+                 [System.IO.File]::Move($exe, $bak)\n\
+                 break\n\
+               }} catch {{\n\
+                 if ($i -eq 24) {{ throw }}\n\
+                 Start-Sleep -Milliseconds 250\n\
+               }}\n\
+             }}\n\
+           }}\n\
+           $srcRoot = [System.IO.Path]::GetFullPath($src).TrimEnd('\\', '/')\n\
+           foreach ($f in (Get-ChildItem -LiteralPath $srcRoot -Recurse -File)) {{\n\
+             $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\\', '/')\n\
+             if ($rel -ieq 'k-pdf.exe') {{ $target = $exe }} else {{ $target = Join-Path $dst $rel }}\n\
+             Copy-WithRetry $f.FullName $target\n\
+           }}\n\
+           if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}\n\
+           Write-Log 'Update applied successfully.'\n\
+         }} catch {{\n\
+           Write-Log ('Update failed: ' + $_.Exception.ToString())\n\
+           if ((Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $exe)) {{\n\
+             try {{ [System.IO.File]::Move($bak, $exe) }} catch {{}}\n\
+           }}\n\
+           exit 1\n\
+         }}\n\
+         Remove-Item -LiteralPath '{staging}' -Recurse -Force -ErrorAction SilentlyContinue\n\
+         Start-Process -FilePath $exe{reopen_args}\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
+        src = ps_escape(pkg_dir),
+        dst = ps_escape(install_dir),
+        exe = ps_escape(exe),
+        log = ps_escape(log_path),
+        staging = ps_escape(staging),
+    )
 }
 
 #[allow(unused_variables)]
@@ -862,7 +922,9 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
 }
 
 fn ps_escape(path: &Path) -> String {
-    path.display().to_string().replace('\'', "''")
+    let raw = path.display().to_string();
+    let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    cleaned.replace('\'', "''")
 }
 
 fn sh_escape(path: &Path) -> String {
@@ -1341,5 +1403,23 @@ mod tests {
         assert!(desktop.contains(&format!("Exec={} %F", bin.join("k-pdf").display())));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_update_script_copies_per_file_and_quotes_reopen_paths() {
+        let script = build_windows_update_script(
+            4242,
+            Path::new(r"\\?\C:\Users\O'Brien\staging\k-pdf-1.0.1-windows-x86_64"),
+            Path::new(r"C:\Program Files\k-pdf"),
+            Path::new(r"C:\Program Files\k-pdf\k-pdf.exe"),
+            Path::new(r"C:\Users\O'Brien\staging"),
+            Path::new(r"C:\Users\O'Brien\AppData\Local\k-pdf\update.log"),
+            &[PathBuf::from(r"C:\My Docs\paper one.pdf")],
+        );
+        assert!(!script.contains("Copy-Item"), "must copy files individually instead of Copy-Item -Recurse");
+        assert!(script.contains("[System.IO.File]::Copy($from, $to, $true)"));
+        assert!(script.contains("C:\\Users\\O''Brien\\staging\\k-pdf-1.0.1-windows-x86_64"));
+        assert!(!script.contains(r"\\?\"));
+        assert!(script.contains(r#"-ArgumentList @('"C:\My Docs\paper one.pdf"')"#));
     }
 }
