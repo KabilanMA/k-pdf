@@ -126,6 +126,7 @@ fn main() -> eframe::Result {
             unsafe { mallopt(M_ARENA_MAX, 2) };
         }
     }
+    k_pdf::update::cleanup_old_executables();
     let args = parse_args();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

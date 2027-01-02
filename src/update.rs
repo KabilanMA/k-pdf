@@ -441,15 +441,56 @@ pub fn download_and_apply(
 }
 
 /// Spawns the newly installed executable (reopening `files`) after an in-place
-/// Linux update.
+/// update (Linux or writable Windows install).
 pub fn relaunch(exe: &Path, files: &[PathBuf]) -> Result<(), String> {
     let mut cmd = Command::new(exe);
     for f in files {
         cmd.arg(f);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
     cmd.spawn().map_err(|e| format!("Updated successfully, but could not restart {}: {e}", exe.display()))?;
     Ok(())
+}
+
+/// Removes leftover `*.old` executable backups left next to the current binary
+/// after a Windows in-place update. Call once on application startup.
+pub fn cleanup_old_executables() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent() else { return };
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else { return };
+    let dir = dir.to_path_buf();
+    let prefix = format!("{name}.");
+    if cleanup_old_executables_in(&dir, &prefix) {
+        // Previous process may still be releasing its image lock for ~200 ms;
+        // retry once on a background thread so the install folder stays clean.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = cleanup_old_executables_in(&dir, &prefix);
+        });
+    }
+}
+
+/// Returns `true` if any matching `.old` file could not yet be removed.
+fn cleanup_old_executables_in(dir: &Path, exe_dot_prefix: &str) -> bool {
+    let mut any_remaining = false;
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let s = fname.to_string_lossy();
+        if s.starts_with(exe_dot_prefix)
+            && s.ends_with(".old")
+            && std::fs::remove_file(entry.path()).is_err()
+        {
+            any_remaining = true;
+        }
+    }
+    any_remaining
 }
 
 // ---------------------------------------------------------------------------
@@ -621,9 +662,23 @@ fn apply_windows_update(
 
     on_stage(UpdateStage::Installing);
     let pid = std::process::id();
+    let writable = is_dir_writable(install_dir);
+
+    // Preferred path on Windows: rename the running `k-pdf.exe` to `.old` and
+    // copy the new binary + models directly in Rust — zero PowerShell scripts,
+    // zero ExecutionPolicy/antivirus blocks, zero Wait-Process races. Windows
+    // NTFS permits renaming a running `.exe` in the same directory; the new
+    // process cleans up the `.old` file on startup via `cleanup_old_executables`.
+    if writable && apply_windows_in_place(&pkg_dir, install_dir, exe, pid).is_ok() {
+        let _ = std::fs::remove_dir_all(staging);
+        return Ok(UpdateStage::ReadyToRestart { relaunch_exe: exe.to_path_buf(), handoff_started: false });
+    }
+
+    // Fallback path when the install folder requires UAC (e.g. Program Files)
+    // or in-place rename was rejected by the filesystem.
     let script_path = std::env::temp_dir().join(format!("k-pdf-update-{pid}.ps1"));
     let log_path = state_dir().unwrap_or_else(std::env::temp_dir).join("update.log");
-    let needs_uac = !is_dir_writable(install_dir);
+    let needs_uac = !writable;
 
     let script = build_windows_update_script(pid, &pkg_dir, install_dir, exe, staging, &log_path, reopen_files);
     std::fs::write(&script_path, script).map_err(|e| format!("Could not write Windows update helper: {e}"))?;
@@ -651,6 +706,81 @@ fn apply_windows_update(
     }
 
     Ok(UpdateStage::ReadyToRestart { relaunch_exe: exe.to_path_buf(), handoff_started: true })
+}
+
+/// Replaces `exe` and all companion files (`k-pdf-cli.exe`, `models/`, docs)
+/// directly in place on Windows by renaming the running `exe` to `<exe>.<pid>.old`
+/// first. Rolls back cleanly if copying the new executable fails.
+fn apply_windows_in_place(pkg_dir: &Path, install_dir: &Path, exe: &Path, pid: u32) -> Result<(), String> {
+    let new_exe = pkg_dir.join("k-pdf.exe");
+    if !new_exe.is_file() {
+        return Err("Update zip did not contain k-pdf.exe.".into());
+    }
+
+    let mut backup_os = exe.as_os_str().to_os_string();
+    backup_os.push(format!(".{pid}.old"));
+    let backup = PathBuf::from(backup_os);
+    let _ = std::fs::remove_file(&backup);
+
+    let moved_old = if exe.is_file() {
+        std::fs::rename(exe, &backup)
+            .map_err(|e| format!("Could not move running executable aside: {e}"))?;
+        true
+    } else {
+        false
+    };
+
+    if let Err(e) = std::fs::copy(&new_exe, exe) {
+        let _ = std::fs::remove_file(exe);
+        if moved_old {
+            let _ = std::fs::rename(&backup, exe);
+        }
+        return Err(format!("Could not install new {}: {e}", exe.display()));
+    }
+
+    // Copy companion files (k-pdf-cli.exe, models/, README, licenses),
+    // preserving any extra user-downloaded models already in `install_dir/models`.
+    copy_tree_overwrite(pkg_dir, install_dir, Some("k-pdf.exe"))?;
+    Ok(())
+}
+
+fn copy_tree_overwrite(src_dir: &Path, dst_dir: &Path, skip_top_file: Option<&str>) -> Result<(), String> {
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Could not create {}: {e}", dst_dir.display()))?;
+    let entries = std::fs::read_dir(src_dir)
+        .map_err(|e| format!("Could not read {}: {e}", src_dir.display()))?;
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let name = entry.file_name();
+        if let Some(skip) = skip_top_file
+            && name.to_string_lossy().eq_ignore_ascii_case(skip)
+        {
+            continue;
+        }
+        let dst = dst_dir.join(&name);
+        if src.is_dir() {
+            copy_tree_overwrite(&src, &dst, None)?;
+        } else if src.is_file() {
+            // If an existing companion binary is busy (e.g. k-pdf-cli.exe),
+            // try renaming it aside first before overwriting.
+            if let Err(first_err) = std::fs::copy(&src, &dst) {
+                let mut tmp_old = dst.as_os_str().to_os_string();
+                tmp_old.push(".old");
+                let tmp_old = PathBuf::from(tmp_old);
+                let _ = std::fs::remove_file(&tmp_old);
+                if std::fs::rename(&dst, &tmp_old).is_ok() {
+                    if let Err(e) = std::fs::copy(&src, &dst) {
+                        let _ = std::fs::rename(&tmp_old, &dst);
+                        return Err(format!("Could not update {}: {e}", dst.display()));
+                    }
+                    let _ = std::fs::remove_file(&tmp_old);
+                } else {
+                    return Err(format!("Could not update {}: {first_err}", dst.display()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_windows_update_script(
@@ -914,9 +1044,11 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Note: CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive in
+        // Win32 CreateProcessW; pair CREATE_NO_WINDOW with CREATE_NEW_PROCESS_GROUP.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     cmd.spawn()
 }
@@ -1421,5 +1553,40 @@ mod tests {
         assert!(script.contains("C:\\Users\\O''Brien\\staging\\k-pdf-1.0.1-windows-x86_64"));
         assert!(!script.contains(r"\\?\"));
         assert!(script.contains(r#"-ArgumentList @('"C:\My Docs\paper one.pdf"')"#));
+    }
+
+    #[test]
+    fn windows_in_place_update_swaps_exe_updates_models_and_cleans_backup() {
+        let root = std::env::temp_dir().join(format!("k-pdf-win-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(install.join("models")).unwrap();
+        std::fs::create_dir_all(pkg.join("models")).unwrap();
+
+        std::fs::write(install.join("k-pdf.exe"), b"old-exe-v1.0.2").unwrap();
+        std::fs::write(install.join("k-pdf-cli.exe"), b"old-cli-v1.0.2").unwrap();
+        std::fs::write(install.join("models/text-detection.rten"), b"old-det").unwrap();
+        std::fs::write(install.join("models/custom-user.onnx"), b"keep-user-model").unwrap();
+
+        std::fs::write(pkg.join("k-pdf.exe"), b"new-exe-v1.0.4").unwrap();
+        std::fs::write(pkg.join("k-pdf-cli.exe"), b"new-cli-v1.0.4").unwrap();
+        std::fs::write(pkg.join("models/text-detection.rten"), b"new-det").unwrap();
+        std::fs::write(pkg.join("README.md"), b"readme").unwrap();
+
+        let exe = install.join("k-pdf.exe");
+        apply_windows_in_place(&pkg, &install, &exe, 9999).unwrap();
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-exe-v1.0.4");
+        assert_eq!(std::fs::read(install.join("k-pdf.exe.9999.old")).unwrap(), b"old-exe-v1.0.2");
+        assert_eq!(std::fs::read(install.join("k-pdf-cli.exe")).unwrap(), b"new-cli-v1.0.4");
+        assert_eq!(std::fs::read(install.join("models/text-detection.rten")).unwrap(), b"new-det");
+        assert_eq!(std::fs::read(install.join("models/custom-user.onnx")).unwrap(), b"keep-user-model");
+        assert_eq!(std::fs::read(install.join("README.md")).unwrap(), b"readme");
+
+        assert!(!cleanup_old_executables_in(&install, "k-pdf.exe."));
+        assert!(!install.join("k-pdf.exe.9999.old").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
