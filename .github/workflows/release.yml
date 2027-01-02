@@ -28,7 +28,11 @@ jobs:
         run: cargo test --release --workspace --locked
       - name: Package
         id: package
-        run: echo "file=$(packaging/linux/package.sh | tail -n 1)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -o pipefail
+          file="$(packaging/linux/package.sh | tail -n 1)"
+          test -n "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: k-pdf-linux
@@ -44,7 +48,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Package
         id: package
-        run: echo "file=$(packaging/windows/package.sh | tail -n 1)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -o pipefail
+          file="$(packaging/windows/package.sh | tail -n 1)"
+          test -n "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: k-pdf-windows
@@ -59,7 +67,11 @@ jobs:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Package
         id: package
-        run: echo "file=$(packaging/macos/bundle.sh | tail -n 1)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -o pipefail
+          file="$(packaging/macos/bundle.sh | tail -n 1)"
+          test -n "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: k-pdf-macos

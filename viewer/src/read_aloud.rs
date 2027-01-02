@@ -2546,8 +2546,11 @@ fn play_pcm(audio: &SynthesizedAudio, stop: &AtomicBool) -> Result<(), String> {
             unsafe { waveOutReset(hwo) };
             break;
         }
-        // SAFETY: `hdr` stays pinned on this stack frame until after `waveOutUnprepareHeader`.
-        let flags = unsafe { std::ptr::read_volatile(&hdr.dwFlags) };
+        // WAVEHDR is `#[repr(C, packed(1))]` in windows-sys, so read `dwFlags`
+        // via raw pointer (`addr_of!` + `read_unaligned`) with a compiler fence
+        // rather than creating an unaligned reference `&hdr.dwFlags`.
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let flags = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!(hdr.dwFlags)) };
         if flags & WHDR_DONE != 0 {
             break;
         }
