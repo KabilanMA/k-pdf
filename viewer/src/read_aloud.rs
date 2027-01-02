@@ -2463,21 +2463,100 @@ fn play_pcm(audio: &SynthesizedAudio, stop: &AtomicBool) -> Result<(), String> {
 
 #[cfg(windows)]
 fn play_pcm(audio: &SynthesizedAudio, stop: &AtomicBool) -> Result<(), String> {
-    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-    if audio.samples.is_empty() {
+    use windows_sys::Win32::Media::Audio::{
+        CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
+        waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
+    };
+    if audio.samples.is_empty() || stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let wav = tts::encode_wav(audio);
-    let dur = Duration::from_secs_f32(audio.samples.len() as f32 / audio.sample_rate.max(1) as f32);
-    // SAFETY: `wav` stays alive and pinned until playback finishes or is stopped with `PlaySoundW(null, ...)`.
-    unsafe {
-        PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+
+    let sample_rate = audio.sample_rate.max(8_000);
+    let make_wfx = |channels: u16| WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: channels,
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate * u32::from(channels) * 2,
+        nBlockAlign: channels * 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+
+    // Stream via WinMM `waveOut` (application media stream, just like browsers
+    // and media players) rather than `PlaySoundW` (which uses System Sounds and
+    // silently fails when System Sounds are muted or on non-44.1 kHz PCM).
+    let mut hwo: HWAVEOUT = std::ptr::null_mut();
+    let mut channels: u16 = 1;
+    let mut wfx = make_wfx(1);
+    let mut rc = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) };
+    if rc != 0 {
+        // Fallback to duplicated stereo for audio drivers that reject mono streams.
+        channels = 2;
+        wfx = make_wfx(2);
+        rc = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) };
     }
-    sleep_interruptible(dur + Duration::from_millis(40), stop);
-    if stop.load(Ordering::SeqCst) {
-        unsafe {
-            PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+    if rc != 0 {
+        return Err(format!(
+            "Could not open Windows audio output (waveOutOpen error {rc}). Check your default playback device."
+        ));
+    }
+
+    let mut bytes = Vec::with_capacity(audio.samples.len() * usize::from(channels) * 2);
+    for &s in &audio.samples {
+        let le = s.to_le_bytes();
+        bytes.extend_from_slice(&le);
+        if channels == 2 {
+            bytes.extend_from_slice(&le);
         }
+    }
+
+    let buf_len = match u32::try_from(bytes.len()) {
+        Ok(n) => n,
+        Err(_) => {
+            unsafe { waveOutClose(hwo) };
+            return Err("Audio buffer too large for Windows waveOut playback.".into());
+        }
+    };
+
+    let mut hdr = WAVEHDR {
+        lpData: bytes.as_mut_ptr(),
+        dwBufferLength: buf_len,
+        ..Default::default()
+    };
+    let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+
+    let rc = unsafe { waveOutPrepareHeader(hwo, &mut hdr, hdr_size) };
+    if rc != 0 {
+        unsafe { waveOutClose(hwo) };
+        return Err(format!("Windows audio prepare failed (waveOutPrepareHeader error {rc})."));
+    }
+
+    let rc = unsafe { waveOutWrite(hwo, &mut hdr, hdr_size) };
+    if rc != 0 {
+        unsafe {
+            waveOutUnprepareHeader(hwo, &mut hdr, hdr_size);
+            waveOutClose(hwo);
+        }
+        return Err(format!("Windows audio write failed (waveOutWrite error {rc})."));
+    }
+
+    // Wait until WinMM sets WHDR_DONE (or user stops/pauses/skips).
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            unsafe { waveOutReset(hwo) };
+            break;
+        }
+        // SAFETY: `hdr` stays pinned on this stack frame until after `waveOutUnprepareHeader`.
+        let flags = unsafe { std::ptr::read_volatile(&hdr.dwFlags) };
+        if flags & WHDR_DONE != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    unsafe {
+        waveOutUnprepareHeader(hwo, &mut hdr, hdr_size);
+        waveOutClose(hwo);
     }
     Ok(())
 }
@@ -2510,17 +2589,26 @@ fn speak_system_fallback(text: &str, speed: f32, stop: &AtomicBool) -> Result<()
     #[cfg(windows)]
     let mut child = {
         let rate = ((speed - 1.0) * 5.0).round().clamp(-5.0, 8.0) as i32;
-        let escaped = text.replace('\'', "''");
         let ps = format!(
-            "Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={rate}; $s.Speak('{escaped}')"
+            "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; \
+             $t=[Console]::In.ReadToEnd(); \
+             Add-Type -AssemblyName System.Speech; \
+             $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             $s.SetOutputToDefaultAudioDevice(); \
+             $s.Rate={rate}; \
+             $s.Speak($t)"
         );
-        tts::silent_command("powershell")
+        let mut child = tts::silent_command("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Could not start Windows speech: {e}"))?
+            .map_err(|e| format!("Could not start Windows speech: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        child
     };
 
     loop {
@@ -2530,7 +2618,25 @@ fn speak_system_fallback(text: &str, speed: f32, stop: &AtomicBool) -> Result<()
             return Ok(());
         }
         match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(status)) => {
+                #[cfg(windows)]
+                if !status.success() {
+                    let mut err_msg = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = se.read_to_string(&mut err_msg);
+                    }
+                    let detail = err_msg.trim();
+                    return Err(if detail.is_empty() {
+                        "Windows built-in speech failed. Open Voices and download a neural voice (e.g. Supertonic 2).".into()
+                    } else {
+                        format!("Windows built-in speech failed: {detail}")
+                    });
+                }
+                #[cfg(not(windows))]
+                let _ = status;
+                return Ok(());
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => return Ok(()),
         }
