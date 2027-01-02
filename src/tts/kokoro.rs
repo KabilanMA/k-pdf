@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rten::{Model, Value, ValueOrView};
-use rten_tensor::{AsView, NdTensor};
+use rten::{Model, NodeId, Value, ValueOrView};
+use rten_tensor::{AsView, Layout, NdTensor, Tensor};
 
 use super::SynthesizedAudio;
 
@@ -27,11 +27,22 @@ struct VoiceStyle {
     rows: usize,
 }
 
+/// Optional intermediate nodes inside `onnx-community/Kokoro-82M-v1.0-ONNX`'s
+/// iSTFTNet generator where PyTorch's ONNX export decomposes `atan2(imag, real)`
+/// as `atan(imag / real)` without guarding `real == 0 && imag == 0` (`0/0 = NaN`).
+struct Atan2FixNodes {
+    real_id: NodeId,
+    imag_id: NodeId,
+    mag_id: NodeId,
+    phase_id: NodeId,
+}
+
 pub struct KokoroTts {
     base_dir: PathBuf,
     model: Model,
     vocab: HashMap<char, i32>,
     style: VoiceStyle,
+    atan2_fix: Option<Atan2FixNodes>,
 }
 
 impl KokoroTts {
@@ -46,10 +57,19 @@ impl KokoroTts {
         let model = Model::load_file(&model_path)
             .map_err(|e| format!("Could not load {}: {e}", model_path.display()))?;
 
+        let atan2_fix = (|| {
+            Some(Atan2FixNodes {
+                real_id: model.find_node("/decoder/decoder/generator/Gather_4_output_0")?,
+                imag_id: model.find_node("/decoder/decoder/generator/Gather_5_output_0")?,
+                mag_id: model.find_node("/decoder/decoder/generator/Sqrt_output_0")?,
+                phase_id: model.find_node("/decoder/decoder/generator/Where_1_output_0")?,
+            })
+        })();
+
         let speaker_id = if speaker.is_empty() { "af_heart" } else { speaker };
         let style = load_voice_style(&base_dir, speaker_id)?;
 
-        Ok(KokoroTts { base_dir, model, vocab, style })
+        Ok(KokoroTts { base_dir, model, vocab, style, atan2_fix })
     }
 
     /// Switches Kokoro voice (`af_heart`, `af_bella`, `am_michael`, `bf_emma`, ...)
@@ -101,18 +121,50 @@ impl KokoroTts {
             let style_tensor = NdTensor::from_data([1, STYLE_DIM], style_slice.to_vec());
             let speed_tensor = NdTensor::from_data([1], vec![speed]);
 
-            let outputs = self
-                .model
-                .run(
-                    vec![
-                        (ids_in, ValueOrView::View(input_ids.view().into())),
-                        (style_in, ValueOrView::View(style_tensor.view().into())),
-                        (speed_in, ValueOrView::View(speed_tensor.view().into())),
-                    ],
-                    &[wav_out],
-                    None,
-                )
-                .map_err(|e| format!("Kokoro synthesis failed: {e}"))?;
+            let outputs = if let Some(fix) = &self.atan2_fix {
+                // Pass 1: evaluate the generator's STFT real/imag/magnitude tensors,
+                // then compute IEEE-exact `atan2(imag, real)` (avoiding `0.0 / 0.0 = NaN`
+                // on silent STFT bins in Kokoro v1.0's ONNX `Div -> Atan -> Where` export).
+                let mid = self
+                    .model
+                    .run(
+                        vec![
+                            (ids_in, ValueOrView::View(input_ids.view().into())),
+                            (style_in, ValueOrView::View(style_tensor.view().into())),
+                            (speed_in, ValueOrView::View(speed_tensor.view().into())),
+                        ],
+                        &[fix.real_id, fix.imag_id, fix.mag_id],
+                        None,
+                    )
+                    .map_err(|e| format!("Kokoro STFT pass failed: {e}"))?;
+
+                let phase_tensor = compute_exact_atan2(&mid[0], &mid[1])?;
+                self.model
+                    .run(
+                        vec![
+                            (ids_in, ValueOrView::View(input_ids.view().into())),
+                            (style_in, ValueOrView::View(style_tensor.view().into())),
+                            (speed_in, ValueOrView::View(speed_tensor.view().into())),
+                            (fix.mag_id, ValueOrView::View(mid[2].as_view())),
+                            (fix.phase_id, ValueOrView::View(phase_tensor.view().into())),
+                        ],
+                        &[wav_out],
+                        None,
+                    )
+                    .map_err(|e| format!("Kokoro synthesis failed: {e}"))?
+            } else {
+                self.model
+                    .run(
+                        vec![
+                            (ids_in, ValueOrView::View(input_ids.view().into())),
+                            (style_in, ValueOrView::View(style_tensor.view().into())),
+                            (speed_in, ValueOrView::View(speed_tensor.view().into())),
+                        ],
+                        &[wav_out],
+                        None,
+                    )
+                    .map_err(|e| format!("Kokoro synthesis failed: {e}"))?
+            };
 
             let wav_f32: Vec<f32> = match &outputs[0] {
                 Value::FloatTensor(t) => t.iter().copied().collect(),
@@ -120,12 +172,31 @@ impl KokoroTts {
             };
             samples.reserve(wav_f32.len());
             for s in wav_f32 {
-                samples.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                let clean = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                samples.push((clean * 32767.0).round() as i16);
             }
         }
 
         Ok(SynthesizedAudio { sample_rate: SAMPLE_RATE, samples })
     }
+}
+
+/// Computes `atan2(imag, real)` elementwise on two equal-shaped `f32` tensors,
+/// mapping `(0.0, 0.0)` cleanly to `0.0` instead of `NaN`.
+fn compute_exact_atan2(real_val: &Value, imag_val: &Value) -> Result<Tensor<f32>, String> {
+    let (Value::FloatTensor(real), Value::FloatTensor(imag)) = (real_val, imag_val) else {
+        return Err("Unexpected tensor type for Kokoro STFT real/imag".into());
+    };
+    let shape = real.shape().to_vec();
+    let real_vec: Vec<f32> = real.iter().copied().collect();
+    let imag_vec: Vec<f32> = imag.iter().copied().collect();
+    let mut phase = Vec::with_capacity(real_vec.len());
+    for i in 0..real_vec.len() {
+        let x = real_vec[i];
+        let y = imag_vec[i];
+        phase.push(y.atan2(x));
+    }
+    Ok(Tensor::from_data(&shape, phase))
 }
 
 fn chunk_tokens(tokens: &[i32], max_len: usize, space_id: Option<i32>) -> Vec<&[i32]> {
@@ -344,9 +415,22 @@ mod tests {
     }
 
     #[test]
+    fn exact_atan2_handles_zero_bins_without_nan() {
+        let real = Value::FloatTensor(Tensor::from_data(&[4], vec![0.0, -1.0, 0.0, 1.0]));
+        let imag = Value::FloatTensor(Tensor::from_data(&[4], vec![0.0, 0.0, 1.0, -1.0]));
+        let phase = compute_exact_atan2(&real, &imag).unwrap();
+        let vals: Vec<f32> = phase.iter().copied().collect();
+        assert!(vals.iter().all(|v| v.is_finite()), "must never produce NaN: {vals:?}");
+        assert_eq!(vals[0], 0.0);
+        assert!((vals[1] - std::f32::consts::PI).abs() < 1e-5);
+        assert!((vals[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((vals[3] + std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+    }
+
+    #[test]
     #[ignore]
     fn live_kokoro_synthesis() {
-        let dir = Path::new("/tmp/kokoro_test");
+        let dir = Path::new("/home/kabilan/.local/share/k-pdf/voices");
         let t0 = std::time::Instant::now();
         let tts = KokoroTts::load(dir, "af_heart").expect("load Kokoro-82M");
         let load_ms = t0.elapsed().as_millis();
@@ -356,14 +440,21 @@ mod tests {
             .expect("synthesize");
         let synth_ms = t1.elapsed().as_millis();
         let secs = audio.samples.len() as f32 / audio.sample_rate as f32;
+        let mut peak = 0i32;
+        let mut sum_sq = 0.0f64;
+        for &s in &audio.samples {
+            let v = i32::from(s);
+            peak = peak.max(v.abs());
+            sum_sq += (v as f64) * (v as f64);
+        }
+        let rms = (sum_sq / audio.samples.len().max(1) as f64).sqrt();
         eprintln!(
-            "Kokoro-82M OK! load={}ms synth={}ms samples={} ({:.2}s @ {}Hz)",
-            load_ms,
-            synth_ms,
+            "Kokoro-82M OK! load={load_ms}ms synth={synth_ms}ms samples={} ({secs:.2}s @ {}Hz) peak={peak} rms={rms:.1}",
             audio.samples.len(),
-            secs,
             audio.sample_rate
         );
         assert!(audio.samples.len() > 12_000, "expected real speech waveform");
+        assert!(peak > 2000, "expected audible speech peak, got {peak}");
+        assert!(rms > 200.0, "expected audible speech RMS, got {rms:.1}");
     }
 }
